@@ -32,6 +32,7 @@ Usage:
   python3 server.py [--port] [--no-open] [--status] [--config-dir]
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import mimetypes
@@ -229,8 +230,7 @@ except ImportError:                                     # pragma: no cover
 #: is provenance.
 _JOBS_FS = os.environ.get("BROWSE_JOBS_FS") or "bnl-home"
 _SAFE_HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-#: A `list` is 9.85 s measured. Re-reading it on every pane repaint would put
-#: a permanent job on the head node; the panel refreshes on its own clock.
+#: A listing walks the shared job store. The panel refreshes on its own clock.
 JOBS_TTL = 20.0
 _JOBS_CACHE = {}
 _JOBS_GUARD = threading.Lock()
@@ -418,11 +418,11 @@ PANEL_HTML = """<div id="interact">
          <label class="muted"><input type="checkbox" id="jwatch"> watch</label>
          <span class="muted" id="jmsg"></span></p>
       <div id="jobs"><p class="muted">not loaded &mdash; a cluster job list is
-         a ten-second read, so it is not fetched until asked. Any host on the
+         fetched when you click Refresh. Any host on the
          shared filesystem serves it; the one that answers is named.</p></div>
     </div>
     <div id="tab-procs" hidden>
-      <p><button id="btn-scan">Scan cluster for stale tool processes</button>
+      <p><button id="btn-scan">Scan cluster processes</button>
          <span class="muted">read-only &mdash; nothing is killed without a
          second click</span></p>
       <div id="procs"></div>
@@ -430,8 +430,7 @@ PANEL_HTML = """<div id="interact">
     <div id="tab-agent" hidden>
       <p><button id="btn-agent">Refresh</button>
          <select id="agent-session"></select>
-         <span class="muted">metadata only &mdash; no message bodies, no tool
-         output, no file contents ever leave ~/.claude</span></p>
+    <span class="muted">Claude Code, Codex, and Antigravity session metadata</span></p>
       <div id="agent-other"></div>
       <div id="agent-now"><p class="muted">loading…</p></div>
       <div id="agent-warn"></div>
@@ -559,7 +558,6 @@ $("#btn-scan").onclick = async () => {
   try {
     const d = await j("/api/procs");
     renderProcs(d.hosts || {});
-    $("#imsg").textContent = "";
   } catch (err) {
     $("#imsg").textContent = "";
     $("#procs").innerHTML = `<div class="err">${esc(err.message)}</div>`;
@@ -577,9 +575,13 @@ function renderProcs(hosts) {
                ${esc(r.error)}</div>`;
       continue;
     }
-    const groups = (r.sessions || []).filter(g => g.root.suspect || g.safe_to_kill);
-    if (!groups.length) { html += `<div class="pev">${esc(host)} — clean</div>`;
-                          continue; }
+    const sessions = r.sessions || [];
+    const groups = sessions.filter(g => g.root.suspect || g.safe_to_kill);
+    const active = sessions.filter(g => !g.root.suspect && !g.safe_to_kill);
+    html += `<div class="pev"><b>${esc(host)}</b> · ${sessions.length} tool sessions ·
+             ${groups.length} flagged</div>`;
+    if (active.length) html += `<details class="pev"><summary>${active.length} unflagged sessions</summary>` +
+      active.map(g => `<div>${esc(g.root.name)} · pid ${g.root.pid} · ${age(g.age_s)}</div>`).join("") + `</details>`;
     for (const g of groups) {
       n++;
       const root = g.root;
@@ -602,12 +604,15 @@ function renderProcs(hosts) {
     }
   }
   $("#procs").innerHTML = html ||
-    `<div class="pev">nothing stale found</div>`;
-  $("#imsg").textContent = n ? `${n} session(s) worth a look` : "";
+    `<div class="pev">No hosts scanned.</div>`;
+  $("#imsg").textContent = n ? `${n} flagged session(s)` : "";
 }
 
 // ---- agent activity (plan section 7) --------------------------------------
 let AGENT_ROOTS = [];
+const agentName = provider => ({claude: "Claude Code", codex: "Codex",
+                                antigravity: "Antigravity"}[provider] || "Agent");
+const agentLabel = s => `${agentName(s.provider)} · ${s.title || s.id.split(":").pop().slice(0,8)}`;
 
 async function loadAgent(session) {
   const b = $("#btn-agent");
@@ -616,7 +621,9 @@ async function loadAgent(session) {
     const d = await j("/api/agent" + (session ? "?session=" +
                       encodeURIComponent(session) : ""));
     if (d.note) { $("#agent-now").innerHTML =
-      `<div class="pev">${esc(d.note)}</div>`; b.disabled = false; return; }
+      `<div class="pev">${esc(d.note)}</div>`;
+      for (const id of ["agent-session", "agent-other", "agent-warn", "agent-time"]) $("#" + id).innerHTML = "";
+      b.disabled = false; return; }
     AGENT_ROOTS = d.roots || [];
     // The picker must NAME the session. Two agents in one repo is not
     // hypothetical -- measured here, two overlapped by an hour and a half --
@@ -626,16 +633,15 @@ async function loadAgent(session) {
     sel.innerHTML = (d.sessions || []).map(s =>
       `<option value="${esc(s.id)}">${s.live ? "● " : "○ "}` +
       `${s.repo ? "[" + esc(s.repo) + "] " : ""}` +
-      `${esc(s.title || s.id.slice(0, 8))} · ${esc(clock(s.mtime))}` +
+      `${esc(agentLabel(s))} · ${esc(clock(s.mtime))}` +
       `${s.via ? " · started in " + esc(s.via) + " (" + s.hits + " refs here)" : ""}` +
       `</option>`).join("");
     sel.value = d.session;
     const others = (d.sessions || []).filter(s => s.live && s.id !== d.session);
     $("#agent-other").innerHTML = others.length
-      ? `<div class="warn" style="margin:.2rem 0">also live in this repo:
+      ? `<div class="warn" style="margin:.2rem 0">Other recent sessions:
          ${others.map(s => `<a data-sess="${esc(s.id)}"
-           style="cursor:pointer;text-decoration:underline">${esc(s.title
-           || s.id.slice(0,8))}</a>`).join(", ")}</div>`
+           style="cursor:pointer;text-decoration:underline">${esc(agentLabel(s))}</a>`).join(", ")}</div>`
       : "";
 
     // NOW -- the single line that matters: what is it doing, or what is it
@@ -645,7 +651,7 @@ async function loadAgent(session) {
                              idle: "b-info", working: "b-ok"}[n.state] || "b-info";
     $("#agent-now").innerHTML =
       `<div class="psess"><h4><span class="badge ${tone}">${esc(n.state)}</span>
-        ${esc(n.detail || "")}
+        ${esc(agentName(d.provider))} · ${esc(d.model || "Model unavailable")} · ${esc(n.detail || "")}
         <span class="muted">${n.since_s != null ? age(n.since_s) : ""}
         · ${d.n_events} events in the tail
         ${d.fleet.n ? "· " + d.fleet.n + " subagent calls (" + d.fleet.open
@@ -2546,12 +2552,9 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as exc:
             return self._err(404, str(exc))
 
-    # The browser still WRITES NOTHING. The one POST below execs the KLayout
-    # launcher, which is the single action plan section 5.4 permits; PUT and
-    # DELETE remain unimplemented, and no route modifies a browsed tree.
     def do_POST(self):
         u = urlparse(self.path)
-        if u.path not in ("/api/klayout", "/api/roots", "/api/procs/kill"):
+        if u.path not in ("/api/klayout", "/api/roots", "/api/procs/kill", "/api/shutdown"):
             self._drain()               # same reason as the refusal below
             return self._err(404, "no such route")
         try:
@@ -2560,6 +2563,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._api_klayout()
             if u.path == "/api/procs/kill":
                 return self._api_kill()
+            if u.path == "/api/shutdown":
+                return self._api_shutdown()
             return self._api_add_root()
         except ValueError as exc:
             # DRAIN FIRST. Refusing without reading the body leaves the client
@@ -2570,6 +2575,18 @@ class Handler(BaseHTTPRequestHandler):
             # it survived this long.
             self._drain()
             return self._err(403, str(exc))
+
+    def _api_shutdown(self):
+        try:
+            body = self._body()
+        except ValueError as exc:
+            return self._err(400, str(exc))
+        if not isinstance(body, dict):
+            return self._err(400, "expected a JSON object")
+        if body.get("pid") != os.getpid() or body.get("repo") != rootsmod.REPO:
+            return self._err(409, "browser identity changed")
+        self._json({"ok": True})
+        threading.Thread(target=self.server.shutdown, daemon=True).start()
 
     def _drain(self, limit=1 << 20):
         """Consume the request body we are about to refuse to act on."""
@@ -3033,16 +3050,22 @@ class Handler(BaseHTTPRequestHandler):
         ss = self._agent_sessions()
         if not ss:
             return self._json({"sessions": [], "note":
-                               "no transcripts for %s"
-                               % agentview.project_dir(rootsmod.REPO)})
+                               "No Claude Code, Codex, or Antigravity sessions found for this workspace."})
         want = (q.get("session") or [""])[0]
         chosen = next((s for s in ss if s["id"] == want), ss[0])
-        out = agentview.summarize(chosen["path"])
+        provider = chosen.get("provider", "claude")
+        out = agentview.summarize(chosen["path"], provider=provider)
+        out["provider"] = provider
+        out["model"] = out.get("model") or chosen.get("model")
+        if not out["n_events"] and chosen.get("steps") is not None:
+            out["now"]["detail"] = "%d steps recorded by Antigravity; no activity log available" % chosen["steps"]
+        elif not chosen["path"]:
+            out["now"]["detail"] = "Session indexed; no local activity log available"
         # title and live MUST survive the projection: they are the whole
         # reason the picker is usable, and the only signal that a second agent
         # is running in this repo right now.
         out["sessions"] = [{"id": s["id"], "size": s["size"],
-                            "mtime": s["mtime"], "title": s["title"],
+                            "mtime": s["mtime"], "title": s["title"], "provider": s.get("provider", "claude"),
                             "live": s["live"], "via": s.get("via"),
                             "hits": s.get("hits"), "repo": s.get("repo")}
                            for s in ss]
@@ -3064,7 +3087,7 @@ class Handler(BaseHTTPRequestHandler):
         seen = {e["id"] for e in own}
         extra = [e for e in agentview.sessions_touching(rootsmod.REPO)
                  if e["id"] not in seen]
-        return sorted(own + extra, key=lambda e: -e["mtime"])[:25]
+        return agentview.recent_sessions(own + extra, 25)
 
     def _api_mc(self, q):
         """Aggregate one artifact across a Monte Carlo run's iterations.
@@ -3139,8 +3162,8 @@ class Handler(BaseHTTPRequestHandler):
         already follows. No second cost model (§6.5), and no fixed interval
         chosen from a guess about how fast the cluster is today.
         """
-        if remotemod is None:
-            return self._err(503, "no cluster transport -- see cluster.py")
+        if remotemod is None or hostsmod is None:
+            return self._err(503, "cluster transport or host selection unavailable")
         # THE JOB STORE IS A FILESYSTEM, NOT A HOST. `$JOBS` lives on the one
         # shared NFS home, so every host returns the same records -- measured:
         # asic6, asic7 and asic8 each return the identical 389-job set (sha
@@ -3168,9 +3191,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(out)
 
         def _read():
+            job_root = next((r.path for r in self.roots if r.kind == "remote"
+                             and r.fs == fs and r.name == "jobs"), "")
+            script = cluster.job_list_script(job_root)
+            deadline = time.monotonic() + 20
+
+            def read_host(host):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                result = remotemod.Transport(host=host, timeout=min(8, remaining)).run_sh(script)
+                data = result.data or {}
+                return result if result.ok and isinstance(data.get("jobs"), list) else None
+
             res, host, elapsed = hostsmod.shared_read(
-                lambda h: remotemod.Transport(host=h, timeout=60).list(),
-                hosts=hosts, fs=fs, prefer=prefer)
+                read_host, hosts=hosts, fs=fs, prefer=prefer)
             if res is None or not res.ok:
                 return None                 # never cached: see shared_cached
             estimate.record("jobs", "remote", 1, elapsed)
@@ -3236,6 +3271,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(503, "procscan is not importable -- it lives "
                                   "beside the cluster transport")
         hosts = [h for h in (q.get("host") or []) if h]
+        if len(hosts) > 24 or any(not _SAFE_HOST.fullmatch(h) for h in hosts):
+            return self._err(400, "invalid process scan host list")
         if not hosts:
             # The CLUSTER's host list, not just the hosts our roots happen to
             # name. Scoping the scan to configured roots missed asic8 entirely
@@ -3248,7 +3285,10 @@ class Handler(BaseHTTPRequestHandler):
                     hosts.append(r.host)
         if not hosts:
             return self._json({"hosts": {}, "note": "no hosts to scan"})
-        return self._json({"hosts": procscan.scan(hosts)})
+        hosts = list(dict.fromkeys(hosts))
+        with ThreadPoolExecutor(max_workers=min(8, len(hosts))) as pool:
+            scans = pool.map(lambda host: procscan.scan([host], timeout=12)[host], hosts)
+            return self._json({"hosts": dict(zip(hosts, scans))})
 
     def _api_kill(self):
         """Terminate ONE process, after re-verifying what it is.

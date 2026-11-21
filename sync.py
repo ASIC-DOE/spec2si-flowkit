@@ -214,6 +214,9 @@ FILES = [
     # Both are stdlib-only, which is this kit's bar: agentview imports
     # json/os/time, runlog adds hashlib/re/sys and agentview.
     ("browse/agentview.py", "browse/agentview.py"),
+    ("browse/agent_sources.py", "browse/agent_sources.py"),
+    ("Open Spec2Si Browser.cmd", "Open Spec2Si Browser.cmd"),
+    ("browse.ps1", "browse.ps1"),
     ("browse/runlog.py", "browse/runlog.py"),
     ("browse/test_agentview.py", "browse/test_agentview.py"),
     ("browse/test_runlog.py", "browse/test_runlog.py"),
@@ -316,8 +319,12 @@ FILES = [
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
+        if os.path.basename(path) in ("Open Spec2Si Browser.cmd", "browse.ps1"):
+            # Git can materialize the Windows launchers with LF or CRLF.
+            h.update(fh.read().replace(b"\r\n", b"\n"))
+        else:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
     return h.hexdigest()
 
 

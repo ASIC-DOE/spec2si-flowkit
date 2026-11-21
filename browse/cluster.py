@@ -321,6 +321,59 @@ emit(kind="file", size=size, truncated=truncated, shown=len(raw),
      b64=base64.b64encode(raw).decode("ascii"))
 '''
 
+_PY_JOBS = _PY_RESOLVE + r'''
+import math, time
+
+root, _ = resolve()
+if not os.environ.get("BROWSE_ROOT"):
+    root = os.path.realpath(os.path.expanduser(os.environ.get("ASICJOBS_DIR") or "~/.asicjobs"))
+
+def record(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+def number(data, key, default=None):
+    v = data.get(key)
+    return v if isinstance(v, (int, float)) and math.isfinite(v) else default
+
+def string(data, key, default=""):
+    v = data.get(key)
+    return v if isinstance(v, str) else default
+
+jobs = []
+try:
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            meta = record(os.path.join(entry.path, "meta.json"))
+            if meta is None:
+                continue
+            status = record(os.path.join(entry.path, "status.json"))
+            result = record(os.path.join(entry.path, "result.json"))
+            current = result if result is not None else status
+            progress = status or {}
+            jobs.append({"jobid": entry.name, "flow": string(meta, "flow"),
+                         "target": string(meta, "target"), "host": string(meta, "host"),
+                         "state": string(current, "state", "unknown") if current is not None else "starting",
+                         "started": number(meta, "started", 0), "heartbeat": number(progress, "heartbeat", 0),
+                         "elapsed_s": number(current or meta, "elapsed_s", 0), "frac": number(progress, "frac"),
+                         "eta_s": number(progress, "eta_s"), "phase": string(progress, "phase"),
+                         "rate_per_s": number(progress, "rate_per_s"), "lic_free": number(progress, "free")})
+except OSError as exc:
+    emit(kind="error", error=str(exc))
+emit(kind="list", now=int(time.time()), jobs=jobs)
+'''
+
+
+def job_list_script(path=""):
+    """Read the report.sh list projection in one process for the browser."""
+    return _script(_PY_JOBS, BROWSE_ROOT=path, BROWSE_REL="")
+
 #: The render runs where the layout is. Only the PNG comes back.
 #:
 #: The renderer is found relative to the ROOT's repo rather than assumed at a

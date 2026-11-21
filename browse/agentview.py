@@ -7,12 +7,9 @@ badly, by scrolling: the agent's actions, the cluster jobs those actions
 launched, and the artifacts they produced. The browser is already tailing two
 of them.
 
-SOURCE: the session transcripts Claude Code already writes to
-`~/.claude/projects/<cwd-slug>/<session>.jsonl`. No configuration, no added
-latency, and retroactive -- this project alone has 204 MB of them on disk. The
-plan's decision stands: tail the transcript, never hook PreToolUse/PostToolUse,
-because a hook spawns a subprocess on every tool call, forever, to obtain data
-already being written.
+Sources are Claude Code transcripts, the Codex thread index and rollouts, and
+Antigravity's conversation index and activity logs. Read indexes and bounded
+log tails in place, without installing per-tool hooks.
 
 =============================== NDA (section 7.2) ==========================
 Transcripts contain full prompts, file contents and tool output -- which for
@@ -35,6 +32,7 @@ Usage:
 import json
 import os
 import time
+import agent_sources
 
 #: The ONLY tool-input fields that may be read. Paths, because "which file"
 #: is the entire point of the view, plus the agent's own one-line description
@@ -52,7 +50,7 @@ TAIL_BUDGET = 2 * 1024 * 1024
 #: (path, size, mtime) -> parsed events. A re-poll of an unchanged file must
 #: not re-parse it.
 _CACHE = {}
-_CACHE_MAX = 8
+_CACHE_MAX = 64
 
 
 def project_slug(cwd):
@@ -115,6 +113,22 @@ def _identify(path, size):
     return title, last
 
 
+def recent_sessions(entries, limit):
+    """Keep the newest session per provider in a bounded, newest-first list."""
+    ordered = sorted(entries, key=lambda e: -e["mtime"])
+    if len(ordered) <= limit:
+        return ordered
+    first = {}
+    for entry in ordered:
+        first.setdefault(entry.get("provider", "claude"), entry["id"])
+    kept = set(list(first.values())[:limit])
+    for entry in ordered:
+        if len(kept) >= limit:
+            break
+        kept.add(entry["id"])
+    return [entry for entry in ordered if entry["id"] in kept]
+
+
 def sessions(cwd=None, home=None, limit=25, identify=True):
     """[{id, path, size, mtime, title, live}] newest first.
 
@@ -127,7 +141,7 @@ def sessions(cwd=None, home=None, limit=25, identify=True):
     try:
         names = os.listdir(d)
     except OSError:
-        return out
+        names = []
     now = time.time()
     for n in names:
         if not n.endswith(".jsonl"):
@@ -137,15 +151,16 @@ def sessions(cwd=None, home=None, limit=25, identify=True):
             st = os.stat(p)
         except OSError:
             continue
-        e = {"id": n[:-6], "path": p, "size": st.st_size,
+        e = {"id": n[:-6], "path": p, "size": st.st_size, "provider": "claude",
              "mtime": int(st.st_mtime), "title": None,
              "live": (now - st.st_mtime) < LIVE_WITHIN_S}
         out.append(e)
-    out.sort(key=lambda e: -e["mtime"])
-    out = out[:limit]
+    out.extend(agent_sources.sessions(cwd or os.getcwd(), home, LIVE_WITHIN_S))
+    out = recent_sessions(out, limit)
     if identify:
         for e in out:
-            e["title"], _last = _identify(e["path"], e["size"])
+            if e["provider"] == "claude":
+                e["title"], _last = _identify(e["path"], e["size"])
     return out
 
 
@@ -195,23 +210,27 @@ def sessions_touching(repo, home=None, limit=25, tail=_TOUCH_TAIL):
     pats = _spellings(repo)
     out = []
     for e in sessions(parent, home=home, limit=limit * 4, identify=False):
-        try:
-            with open(e["path"], "rb") as fh:
-                if e["size"] > tail:
-                    fh.seek(e["size"] - tail)
-                raw = fh.read()
-        except OSError:
-            continue
-        hits = sum(raw.count(p) for p in pats)
+        if e["provider"] == "claude":
+            try:
+                with open(e["path"], "rb") as fh:
+                    if e["size"] > tail:
+                        fh.seek(e["size"] - tail)
+                    raw = fh.read()
+            except OSError:
+                continue
+            hits = sum(raw.count(p) for p in pats)
+        else:
+            budget = max(tail, TAIL_BUDGET) if e["provider"] == "codex" else tail
+            events = read_events(e["path"], budget=budget, provider=e["provider"])
+            hits = sum(agent_sources.in_workspace(ev.get("path"), repo, parent) for ev in events)
         if not hits:
             continue
         e["via"] = parent
         e["hits"] = hits
-        e["title"], _last = _identify(e["path"], e["size"])
+        if e["provider"] == "claude":
+            e["title"], _last = _identify(e["path"], e["size"])
         out.append(e)
-        if len(out) >= limit:
-            break
-    return out
+    return recent_sessions(out, limit)
 
 
 def _safe_input(inp):
@@ -231,7 +250,7 @@ def _safe_input(inp):
     return path, summary
 
 
-def _events_from(lines):
+def _events_from(lines, metadata=None):
     """Transcript lines -> metadata events. The only place records are read."""
     events = []
     pending = {}                       # tool_use_id -> event awaiting a result
@@ -248,6 +267,10 @@ def _events_from(lines):
         ts = rec.get("timestamp")
         side = bool(rec.get("isSidechain"))
         msg = rec.get("message")
+        if metadata is not None and not side and isinstance(msg, dict):
+            model = agent_sources.identifier(msg.get("model"))
+            if model and model != "<synthetic>":
+                metadata["model"] = model
         blocks = msg.get("content") if isinstance(msg, dict) else None
         # A human turn arrives with content as a STRING, not a block list --
         # which the list-only guard below skipped entirely, so every action in
@@ -314,17 +337,19 @@ def _delta(a, b):
     return None
 
 
-def read_events(path, budget=TAIL_BUDGET):
+def _read_activity(path, budget, provider):
     """Tail one transcript into metadata events, cached by (size, mtime).
 
     Tail-only and bounded: 204 MB across this project's sessions must never be
     parsed eagerly, and the newest file grows while the agent is working.
     """
+    if not path:
+        return [], None
     try:
         st = os.stat(path)
     except OSError:
-        return []
-    key = (path, st.st_size, int(st.st_mtime))
+        return [], None
+    key = (path, st.st_size, st.st_mtime_ns, budget, provider)
     hit = _CACHE.get(key)
     if hit is not None:
         return hit
@@ -339,12 +364,21 @@ def read_events(path, budget=TAIL_BUDGET):
             else:
                 raw = fh.read()
     except OSError:
-        return []
-    events = _events_from(raw.decode("utf-8", "replace").splitlines())
+        return [], None
+    lines = raw.decode("utf-8", "replace").splitlines()
+    if provider == "claude":
+        metadata = {}
+        activity = (_events_from(lines, metadata), metadata.get("model"))
+    else:
+        activity = agent_sources.events(lines, provider)
     if len(_CACHE) >= _CACHE_MAX:
         _CACHE.clear()
-    _CACHE[key] = events
-    return events
+    _CACHE[key] = activity
+    return activity
+
+
+def read_events(path, budget=TAIL_BUDGET, provider="claude"):
+    return _read_activity(path, budget, provider)[0]
 
 
 #: Extensions worth linking straight into the viewer -- the "the agent just
@@ -493,12 +527,14 @@ def turns(events, limit=8):
     return [t for t in out if t["actions"]][-limit:]
 
 
-def summarize(path, budget=TAIL_BUDGET, timeline=40):
+def summarize(path, budget=TAIL_BUDGET, timeline=40, provider="claude"):
     """Everything the panel needs from one transcript, metadata only."""
-    events = read_events(path, budget)
+    events, model = _read_activity(path, budget, provider)
+    events = [event for event in events if event["kind"] != "scope"]
     recent = [e for e in events if e["kind"] == "tool"][-timeline:]
     return {
         "now": now_state(events),
+        "model": model,
         "thrash": thrash(events),
         "fleet": fleet(events),
         "looked_at": looked_at(events),
@@ -538,7 +574,7 @@ def _main(argv=None):
         return 1
     print("%d session(s); newest %s (%.1f MB)"
           % (len(ss), ss[0]["id"][:8], ss[0]["size"] / 1048576.0))
-    s = summarize(ss[0]["path"])
+    s = summarize(ss[0]["path"], provider=ss[0]["provider"])
     print("now      : %(state)s -- %(detail)s" % s["now"])
     print("events   : %d in the tail" % s["n_events"])
     if s["fleet"]["n"]:

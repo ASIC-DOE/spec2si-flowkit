@@ -21,7 +21,7 @@ else:
     stale checkout made the design-record badges cry wolf once, and that is
     the first thing to rule out;
   * which of their browsers are running, where, and on which build; it can
-    START a stopped one (the repo's own vendored `browse/server.py`, so each
+    start, stop or restart them (the repo's own vendored `browse/server.py`, so each
     checkout still serves itself, ADR-0004);
   * the cluster's jobs and stale processes, ONCE for the machine -- the
     same panel the repo pages carry, reading the same shared cache file;
@@ -34,8 +34,12 @@ server's port walk can never land on it and `--status` scans never mistake
 it for one: its health reply says `artifact-hub`, not `artifact-browser`.
 """
 import argparse
+import base64
+from http.client import HTTPConnection, HTTPException
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
 import threading
@@ -62,6 +66,7 @@ HUB_PORT = 8729
 START_GRACE_S = 25.0
 _STARTING = {}                                         # repo path -> started at
 _STARTING_GUARD = threading.Lock()
+_LIFECYCLE_GUARD = threading.Lock()
 
 
 # ----------------------------------------------------------------- the repos
@@ -131,7 +136,7 @@ def live_browsers(extra_urls=()):
     """
     urls = ["http://127.0.0.1:%d/" % p for p in
             range(server.DEFAULT_PORT, server.DEFAULT_PORT + server.PORT_SPAN)]
-    urls += [u for u in extra_urls if u and u not in urls]
+    urls += [u for u in extra_urls if _local_port(u) and u not in urls]
     got = _parallel(lambda u: server.probe(u, timeout=1.0), urls)
     return [dict(h, url=u) for u, h in zip(urls, got) if h]
 
@@ -149,9 +154,14 @@ def browser_state(repo, live=None):
     if live is None:
         live = live_browsers([_state_url(repo)])
     for h in live:
-        if _same(h.get("repo"), repo):
+        if isinstance(h.get("repo"), str) and _same(h["repo"], repo):
             return {"url": h["url"], "ui": h.get("ui"), "pid": h.get("pid")}
     return None
+
+
+def _local_port(url):
+    m = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/?", url or "") if isinstance(url, str) else None
+    return int(m[1]) if m and int(m[1]) <= 65535 else None
 
 
 def repos():
@@ -198,9 +208,7 @@ def start(repo):
         cmd = [sys.executable, os.path.join(_HERE, "launch.py"), repo,
                "--no-open"]
     os.makedirs(tools.cache_dir(), exist_ok=True)
-    log = open(_log_path(repo), "ab")
-    kw = {"cwd": repo, "stdin": subprocess.DEVNULL, "stdout": log,
-          "stderr": subprocess.STDOUT}
+    kw = {"cwd": repo, "stdin": subprocess.DEVNULL, "stderr": subprocess.STDOUT}
     if os.name == "nt":
         kw["creationflags"] = (subprocess.CREATE_NEW_PROCESS_GROUP
                                | getattr(subprocess, "DETACHED_PROCESS", 0))
@@ -209,11 +217,94 @@ def start(repo):
     env = dict(os.environ)
     env.pop("BROWSE_REPO", None)       # the hub's pin must not leak into it
     kw["env"] = env
-    subprocess.Popen(cmd, **kw)
-    log.close()
+    with open(_log_path(repo), "ab") as log:
+        subprocess.Popen(cmd, stdout=log, **kw)
     with _STARTING_GUARD:
         _STARTING[repo] = time.time()
     return cmd
+
+
+_WINDOWS_LEGACY_STOP = r'''
+$ErrorActionPreference = 'Stop'
+$target = Get-Process -Id ([int]$env:SPEC2SI_BROWSER_PID)
+$null = $target.Handle
+$info = Get-CimInstance Win32_Process -Filter "ProcessId=$($target.Id)"
+$entry = [regex]::Match($info.CommandLine, '^\s*(?:"[^"]+"|\S+)\s+(?:"([^"]+)"|([^\s"]+))(?=\s|$)')
+$path = $entry.Groups[1].Value + $entry.Groups[2].Value
+if ($target.HasExited -or $target.ProcessName -notmatch '^python[0-9.w]*$' -or
+    -not $entry.Success -or $path -ne $env:SPEC2SI_BROWSER_SCRIPT) {
+    throw 'The process is not the verified checkout browser.'
+}
+$null = Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 `
+    -LocalPort ([int]$env:SPEC2SI_BROWSER_PORT) -OwningProcess $target.Id
+$target.Kill()
+if (-not $target.WaitForExit(5000)) { throw 'The old browser did not stop.' }
+'''
+
+
+def _stop_legacy(repo, pid, port):
+    """An older browser lacks the shutdown route. Verify its OS identity first."""
+    script = os.path.realpath(os.path.join(repo, "browse", "server.py"))
+    if os.name == "nt":
+        encoded = base64.b64encode(_WINDOWS_LEGACY_STOP.encode("utf-16le")).decode("ascii")
+        env = dict(os.environ, SPEC2SI_BROWSER_PID=str(pid), SPEC2SI_BROWSER_PORT=str(port),
+                   SPEC2SI_BROWSER_SCRIPT=script)
+        p = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                           env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if p.returncode:
+            raise RuntimeError("Could not verify and stop the legacy browser. Close its terminal and click Start.")
+        return
+
+    proc = "/proc/%d" % pid
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        raise RuntimeError("Close this legacy browser from its terminal, then click Start.")
+    handle = os.pidfd_open(pid)
+    try:
+        with open(os.path.join(proc, "cmdline"), "rb") as fh:
+            argv = [os.fsdecode(arg) for arg in fh.read().split(b"\0") if arg]
+        executable = os.path.basename(os.readlink(os.path.join(proc, "exe")))
+        cwd = os.readlink(os.path.join(proc, "cwd"))
+        if (os.stat(proc).st_uid != os.getuid() or len(argv) < 2 or
+                not re.fullmatch(r"python[0-9.]*", executable) or
+                not _same(os.path.join(cwd, argv[1]), script)):
+            raise RuntimeError("The old process is not the verified checkout browser.")
+        signal.pidfd_send_signal(handle, signal.SIGTERM)
+    finally:
+        os.close(handle)
+
+
+def stop(repo, browser):
+    """Stop a freshly verified browser for `repo` and wait for its listener."""
+    url, pid = browser["url"], browser["pid"]
+    port = _local_port(url)
+    if port is None or type(pid) is not int or pid <= 1 or pid == os.getpid():
+        raise RuntimeError("Invalid local browser identity.")
+    checked = server.probe(url, timeout=2)
+    if not checked or checked.get("pid") != pid or not _same(checked.get("repo"), repo):
+        raise RuntimeError("The browser identity changed. Refresh the hub and try again.")
+
+    conn = HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        conn.request("POST", "/api/shutdown", json.dumps({"pid": pid, "repo": checked["repo"]}),
+                     {"Content-Type": "application/json", "Origin": url.rstrip("/")})
+        response = conn.getresponse()
+        response.read()
+        status = response.status
+    finally:
+        conn.close()
+    if status == 404:
+        _stop_legacy(repo, pid, port)
+    elif status != 200:
+        raise RuntimeError("The browser refused shutdown (HTTP %d)." % status)
+
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        current = server.probe(url, timeout=0.4)
+        if not current or current.get("pid") != pid:
+            return
+        time.sleep(0.1)
+    raise RuntimeError("The browser did not stop in time.")
 
 
 def locate(path):
@@ -277,7 +368,7 @@ class HubHandler(server.Handler):
                 return self._json({"app": "artifact-hub", "ui": HUB_UI,
                                    "pid": os.getpid()})
             if u.path == "/api/hub":
-                return self._json({"repos": repos(), "ui": server.UI_VERSION})
+                return self._json({"repos": repos(), "ui": server.UI_VERSION, "hub_ui": HUB_UI})
             if u.path == "/api/hub/locate":
                 return self._json(locate((q.get("path") or [""])[0]))
             if u.path in self._PASS_GET:
@@ -294,7 +385,9 @@ class HubHandler(server.Handler):
         u = urlparse(self.path)
         if u.path == "/api/procs/kill":
             return server.Handler.do_POST(self)
-        if u.path != "/api/hub/start":
+        action = {"/api/hub/start": "start", "/api/hub/stop": "stop",
+                  "/api/hub/restart": "restart"}.get(u.path)
+        if action is None:
             self._drain()
             return self._err(404, "no such route")
         try:
@@ -303,8 +396,7 @@ class HubHandler(server.Handler):
             self._drain()
             return self._err(403, str(exc))
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+            body = self._body()
         except (ValueError, OSError):
             return self._err(400, "expected a JSON body")
         want = body.get("repo") if isinstance(body, dict) else None
@@ -312,10 +404,27 @@ class HubHandler(server.Handler):
                      if os.path.basename(r) == want), None)
         if repo is None:
             return self._err(400, "not an onboarded repo: %r" % (want,))
-        if browser_state(repo):
-            return self._json({"ok": True, "already": True})
-        cmd = start(repo)
-        return self._json({"ok": True, "cmd": cmd, "log": _log_path(repo)})
+        with _LIFECYCLE_GUARD:
+            running = browser_state(repo)
+            if action == "start":
+                if running:
+                    return self._json({"ok": True, "already": True})
+                with _STARTING_GUARD:
+                    if time.time() - _STARTING.get(repo, 0) < START_GRACE_S:
+                        return self._json({"ok": True, "starting": True})
+            elif not running or running["pid"] != body.get("pid"):
+                return self._err(409, "The browser changed. Refresh the hub and try again.")
+            try:
+                if action != "start":
+                    stop(repo, running)
+                    with _STARTING_GUARD:
+                        _STARTING.pop(repo, None)
+                if action == "stop":
+                    return self._json({"ok": True})
+                cmd = start(repo)
+                return self._json({"ok": True, "cmd": cmd, "log": _log_path(repo)})
+            except (RuntimeError, OSError, HTTPException, subprocess.SubprocessError) as exc:
+                return self._err(503, str(exc))
 
     def _agent_sessions(self):
         """Every repo's sessions and the parent directory's, labelled.
@@ -341,7 +450,7 @@ class HubHandler(server.Handler):
                     seen.add(e["id"])
                     e["repo"] = par.replace("\\", "/")
                     out.append(e)
-        return sorted(out, key=lambda e: -e["mtime"])[:30]
+        return agentview.recent_sessions(out, 30)
 
 
 HUB_PAGE = """<!doctype html>
@@ -362,8 +471,8 @@ HUB_PAGE = """<!doctype html>
 </header>
 <div id="hubmain">
   <table id="repos"><tr><td class="muted">loading…</td></tr></table>
-  <p class="muted">Each repo's browser serves only that repo. <b>Open</b> goes
-    to it; <b>Start</b> runs the repo's own <code>browse/server.py</code>.
+  <p id="hub-action" class="muted" role="status"></p>
+  <p class="muted">Restart loads the browser code from that checkout.
     Behind counts are as of each checkout's last fetch.</p>
 </div>
 """ + server.PANEL_HTML + """<script>
@@ -376,7 +485,7 @@ async function j(u) {
   return r.json();
 }
 function status(t) { const e = $("#status"); e.textContent = e.title = t || ""; }
-const UI_REPOS = "__REPO_UI__";
+const HUB_BUILD = "__UI__";
 
 // The artifact link-out, hub flavour: ask the hub which repo's browser holds
 // the file, and open THAT browser at it.
@@ -399,14 +508,14 @@ function gitCell(g) {
   return parts.join(" ");
 }
 
-function browserCell(r) {
+function browserCell(r, expected) {
   if (r.browser) {
     const b = r.browser;
     const port = (b.url.match(/:(\\d+)\\//) || [])[1] || "";
-    const old = b.ui && b.ui !== UI_REPOS
+    const old = b.ui && b.ui !== expected
       ? ` <span class="badge b-warn" title="that browser runs ui ${esc(b.ui)};
-          this installation's is ${esc(UI_REPOS)} -- restart it, or re-vendor">
-          older build</span>` : "";
+          the hub expects ${esc(expected)}. Restart to load this checkout's code.">
+          different build</span>` : "";
     return `<span class="badge b-ok">running</span> :${esc(port)}${old}`;
   }
   if (r.starting) return '<span class="badge b-run">starting…</span>';
@@ -416,6 +525,7 @@ function browserCell(r) {
 }
 
 let POLL = null;
+const BUSY = new Set();
 async function loadRepos() {
   let d;
   try { d = await j("/api/hub"); }
@@ -429,28 +539,40 @@ async function loadRepos() {
       <td title="${esc(r.path)}">${esc(r.name)}</td>
       <td class="muted">${esc(r.describe || "")}</td>
       <td>${gitCell(r.git)}</td>
-      <td>${browserCell(r)}</td>
+      <td>${browserCell(r, d.ui)}</td>
       <td>${r.browser
-        ? `<a href="${esc(r.browser.url)}" target="_blank"><button>Open</button></a>`
-        : `<button data-start="${esc(r.name)}" ${r.starting ? "disabled" : ""}>Start</button>`}</td>
+        ? `<a href="${esc(r.browser.url)}" target="_blank"><button>Open</button></a> ` +
+          ["Restart", "Stop"].map(label => `<button data-action="${label.toLowerCase()}"
+             data-repo="${esc(r.name)}" data-pid="${esc(r.browser.pid)}"
+             ${BUSY.has(r.name) ? "disabled" : ""}>${label}</button>`).join(" ")
+        : `<button data-action="start" data-repo="${esc(r.name)}"
+             ${r.starting || BUSY.has(r.name) ? "disabled" : ""}>Start</button>`}</td>
     </tr>`).join("");
   const up = d.repos.filter(r => r.browser).length;
-  status(`${up} of ${d.repos.length} browsers running`);
+  status(d.hub_ui && d.hub_ui !== HUB_BUILD ? "Hub updated. Reload this tab."
+         : `${up} of ${d.repos.length} browsers running`);
   // poll quickly only while something is starting; otherwise a slow glance
   if (POLL) clearTimeout(POLL);
   POLL = setTimeout(loadRepos, d.repos.some(r => r.starting) ? 1500 : 15000);
 }
 
 $("#repos").onclick = async e => {
-  const b = e.target.closest("[data-start]");
+  const b = e.target.closest("[data-action]");
   if (!b) return;
-  b.disabled = true; b.textContent = "starting…";
+  const {action, repo, pid} = b.dataset;
+  if (BUSY.has(repo)) return;
+  BUSY.add(repo);
+  b.closest("tr").querySelectorAll("[data-action]").forEach(x => x.disabled = true);
+  const msg = $("#hub-action");
+  msg.textContent = `${b.textContent} requested for ${repo}…`;
   try {
-    const r = await fetch("/api/hub/start", {method: "POST",
+    const r = await fetch("/api/hub/" + action, {method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({repo: b.dataset.start})});
+      body: JSON.stringify({repo, pid: pid ? Number(pid) : undefined})});
     if (!r.ok) throw new Error(await r.text());
-  } catch (err) { status("start failed: " + err.message); }
+    msg.textContent = action === "stop" ? `Stopped ${repo}.` : `${b.textContent} requested for ${repo}.`;
+  } catch (err) { msg.textContent = err.message; }
+  BUSY.delete(repo);
   loadRepos();
 };
 
@@ -463,8 +585,7 @@ HUB_UI = server.hashlib.sha256(HUB_PAGE.encode("utf-8")).hexdigest()[:7]
 
 
 def hub_page():
-    return (HUB_PAGE.replace("__UI__", HUB_UI)
-            .replace("__REPO_UI__", server.UI_VERSION))
+    return HUB_PAGE.replace("__UI__", HUB_UI)
 
 
 # ----------------------------------------------------------------- running it

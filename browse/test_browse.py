@@ -1784,7 +1784,7 @@ def test_the_scan_route_is_read_only_and_needs_no_guard():
             return ["asicX"]
 
         @staticmethod
-        def scan(hosts):
+        def scan(hosts, timeout):
             _Stub.asked = list(hosts)
             return {h: {"procs": [], "sessions": [], "error": None}
                     for h in hosts}
@@ -1841,6 +1841,8 @@ def test_the_agent_route_keeps_the_session_identity():
     import http.client
 
     class _Stub(object):
+        recent_sessions = staticmethod(server.agentview.recent_sessions)
+
         @staticmethod
         def sessions(cwd):
             return [{"id": "aaa", "path": "/tmp/aaa.jsonl", "size": 10,
@@ -1860,7 +1862,7 @@ def test_the_agent_route_keeps_the_session_identity():
                      "via": "/parent", "hits": 1}]
 
         @staticmethod
-        def summarize(path):
+        def summarize(path, provider="claude"):
             return {"now": {"state": "idle"}, "turns": [], "timeline": [],
                     "thrash": [], "fleet": {"n": 0}, "n_events": 0}
 
@@ -2448,7 +2450,8 @@ class _FakeJobs(object):
                  only=None):
         self.host, self._ok, self._jobs, self._only = host, ok, jobs or [], only
 
-    def list(self):
+    def run_sh(self, script):
+        assert "os.scandir" in script
         _FakeJobs.calls += 1
         _FakeJobs.tried.append(self.host)
 
@@ -3636,6 +3639,76 @@ def _hub_server(hub):
     srv = hub.server._Server(("127.0.0.1", 0), hub.HubHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, "http://127.0.0.1:%d" % srv.server_address[1]
+
+
+def test_the_hub_restarts_only_the_browser_shown_in_the_row():
+    import http.client
+    from unittest.mock import patch
+
+    hub = _hub()
+    repo = os.path.join(os.path.abspath(os.sep), "spec2si-example")
+    running = {"pid": 1234, "url": "http://127.0.0.1:8730/", "repo": repo}
+    actions = []
+    srv, _ = _hub_server(hub)
+
+    def post(action, pid, origin=None, name="spec2si-example"):
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        headers = {"Content-Type": "application/json"}
+        if origin:
+            headers["Origin"] = origin
+        try:
+            conn.request("POST", "/api/hub/" + action, json.dumps({"repo": name, "pid": pid}), headers)
+            response = conn.getresponse()
+            response.read()
+            return response.status
+        finally:
+            conn.close()
+
+    try:
+        with patch.object(hub.launch, "onboarded", return_value=[repo]), \
+             patch.object(hub, "browser_state", return_value=running), \
+             patch.object(hub, "stop", side_effect=lambda r, b: actions.append(("stop", r, b["pid"]))), \
+             patch.object(hub, "start", side_effect=lambda r: actions.append(("start", r))):
+            assert post("stop", 1234, origin="http://elsewhere") == 403
+            assert post("restart", 1234, name="other") == 400
+            assert post("restart", 9999) == 409
+            assert not actions
+            assert post("restart", 1234) == 200
+            assert actions == [("stop", repo, 1234), ("start", repo)]
+            assert post("stop", 1234) == 200
+            assert actions[-1] == ("stop", repo, 1234)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_browser_shutdown_checks_the_running_identity():
+    import http.client
+    import threading
+    from unittest.mock import patch
+
+    srv = _live_server()
+
+    def post(body):
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        try:
+            conn.request("POST", "/api/shutdown", json.dumps(body), {"Content-Type": "application/json"})
+            response = conn.getresponse()
+            response.read()
+            return response.status
+        finally:
+            conn.close()
+
+    done = threading.Event()
+    try:
+        with patch.object(srv, "shutdown", side_effect=done.set):
+            assert post({"pid": os.getpid(), "repo": "somewhere else"}) == 409
+            assert not done.is_set()
+            assert post({"pid": os.getpid(), "repo": server.rootsmod.REPO}) == 200
+            assert done.wait(2)
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_the_hub_serves_no_files_and_starts_only_onboarded_repos():

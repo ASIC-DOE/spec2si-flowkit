@@ -28,6 +28,76 @@ SECRETS = [
 ]
 
 
+def test_indexed_agents_report_model_and_only_activity_metadata():
+    from pathlib import Path
+    import sqlite3
+    from agent_sources import path_key
+
+    assert path_key(r"\\?\C:\dev\demo") == path_key("/mnt/c/dev/demo")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        parent = home / "dev"
+        repo = parent / "demo"
+        codex = home / ".codex"
+        codex_log = codex / "sessions" / "rollout.jsonl"
+        codex_log.parent.mkdir(parents=True)
+        codex_records = [
+            {"type": "turn_context", "payload": {"model": "gpt-example"}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": "read_file",
+             "call_id": "call_1", "arguments": json.dumps({"path": str(repo / "report.json"),
+                                                            "command": SECRETS[0]})}},
+            {"type": "response_item", "payload": {"type": "function_call_output",
+                                                  "call_id": "call_1", "output": SECRETS[1]}},
+        ]
+        codex_log.write_text("\n".join(map(json.dumps, codex_records)), encoding="utf-8")
+        db = sqlite3.connect(str(codex / "state_5.sqlite"))
+        with db:
+            db.execute("CREATE TABLE threads (id, rollout_path, cwd, updated_at, model, archived)")
+            db.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?)",
+                       ("demo", str(codex_log), str(repo), 0, "previous-model", 0))
+        db.close()
+
+        agy = home / ".gemini" / "antigravity"
+        agy_log = agy / "brain" / "demo" / ".system_generated" / "logs" / "transcript.jsonl"
+        agy_log.parent.mkdir(parents=True)
+        agy_log.write_text(json.dumps({"type": "PLANNER_RESPONSE", "status": "DONE",
+                                      "model": "gemini-example", "thinking": SECRETS[2],
+                                      "tool_calls": [{"name": "read_file", "args": {
+                                          "Path": str(repo / "layout.png"), "Content": SECRETS[3]}}]}),
+                           encoding="utf-8")
+        db = sqlite3.connect(str(agy / "conversation_summaries.db"))
+        with db:
+            db.execute("CREATE TABLE conversation_summaries (conversation_id, workspace_uris, "
+                       "last_modified_time, not_fully_idle, killed, step_count)")
+            db.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                       ("demo", json.dumps([parent.as_uri()]), "2026-10-01T00:00:00Z", 1, 0, 1))
+        db.close()
+
+        direct = agentview.sessions(str(repo), home=str(home))
+        parent_owned = agentview.sessions_touching(str(repo), home=str(home))
+        assert [s["id"] for s in direct] == ["codex:demo"]
+        assert [s["id"] for s in parent_owned] == ["antigravity:demo"]
+        assert not agentview.sessions_touching(str(repo) + "-other", home=str(home))
+        for session, model in zip(direct + parent_owned, ("gpt-example", "gemini-example")):
+            summary = agentview.summarize(session["path"], provider=session["provider"])
+            assert summary["model"] == model
+            assert summary["timeline"][0]["tool"] == "read_file"
+            assert summary["timeline"][0]["done"]
+            assert not any(secret in json.dumps(summary) for secret in SECRETS)
+
+
+def test_claude_model_uses_primary_session_metadata():
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "claude.jsonl"
+        log.write_text("\n".join([
+            _rec(message={"model": "claude-primary", "content": []}),
+            _rec(isSidechain=True, message={"model": "claude-subagent", "content": []}),
+        ]), encoding="utf-8")
+        assert agentview.summarize(log)["model"] == "claude-primary"
+
+
 def _rec(**kw):
     base = {"type": "assistant", "timestamp": "2026-07-31T10:00:00.000Z",
             "sessionId": "s1", "isSidechain": False, "cwd": "C:\\dev\\X"}
@@ -173,7 +243,7 @@ def test_the_emitted_KEY_SET_is_closed():
         return acc
 
     got = keys(agentview.summarize(p), set())
-    allowed = {"now", "state", "detail", "tool", "since_s",
+    allowed = {"now", "state", "detail", "tool", "since_s", "model",
                "thrash", "kind", "path", "n", "why",
                "fleet", "open", "tools",
                "looked_at", "t", "n_events",

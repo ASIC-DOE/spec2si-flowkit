@@ -18,6 +18,10 @@ nothing installed beyond Python.
 
 ## Quick start
 
+On Windows, double-click **Open Spec2Si Browser.cmd** in any configured checkout
+to open the hub. Run `.\browse.ps1 --list` from PowerShell to list available
+checkouts, or `.\browse.ps1 tsmc28` to open a particular repository.
+
 In any port checkout:
 
 ```bash
@@ -36,8 +40,10 @@ python browse/hub.py
 
 It opens `http://127.0.0.1:8729`: one row per repo with what it is, its
 branch and how far it is ahead of or behind its upstream (as of its last
-fetch), whether its browser is running, and **Open** / **Start** buttons.
-Start runs that repo's own `browse/server.py`. Below the table is the
+fetch), and whether its browser is running. Use **Open**, **Start**, **Stop**,
+or **Restart** from the table. Restart loads the browser code from the checkout
+and can open a different port. Reload a stale hub tab to pick up the latest
+controls. Below the table is the
 Jobs / Processes / Agent strip, once for the whole machine. The hub itself
 reads no repository files.
 
@@ -55,7 +61,7 @@ reads no repository files.
 | find the cluster's copy | open a cluster root (grouped under *BNL cluster*). OA libraries, the content store, the design record and work trees are each labelled for what they are — see the table below |
 | see what is running on the cluster | **Jobs** tab → Refresh (tick *watch* to keep it updating) |
 | find a stale licence-holding tool | **Processes** tab → Scan. Nothing is killed without a second, confirmed click |
-| see what an agent is doing | **Agent** tab: the live state, the turns, the files it touched. Sessions started in the parent directory (e.g. `C:/dev`) that worked in this repo are listed too |
+| see what an agent is doing | **Agent** tab: choose a Claude Code, Codex, or Antigravity session to see its provider, last reported model, and available activity metadata. Parent-workspace sessions appear in a port when their recent activity names a path there |
 | send someone the exact view | copy the address bar: `#r=<root>&p=<folder>&v=<file>` opens the same view |
 
 ## What the labels mean
