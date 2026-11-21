@@ -845,7 +845,7 @@ function paintRoots() {
       g.roots.map(r =>
         `<div class="item ${r.exists === false ? "muted" : ""}"
            data-root="${esc(r.name)}"
-           title="${esc(r.kind === "remote" ? r.host + ":" + r.path : r.path)}"
+           title="${esc(r.kind === "remote" ? r.path + " via " + r.host : r.path)}"
            >${esc(r.name)}` +
         (ROLE_CHIP[r.role] ? `<span class="rolechip muted">${esc(ROLE_CHIP[r.role][0])}</span>` : "") +
         (r.exists === false ? ' <span class="meta">missing</span>' : "") +
@@ -919,10 +919,10 @@ async function open(root, rel) {
   SLUG = (ROOTS.find(r => r.name === root) || {}).slug;
   document.querySelectorAll("[data-root]").forEach(
     el => el.classList.toggle("sel", el.dataset.root === root));
-  const remote = (ROOTS.find(r => r.name === root) || {}).kind === "remote";
+  const selected = ROOTS.find(r => r.name === root) || {};
   // An ssh round trip is fast when multiplexed and slow when NFS is cold.
   // Say which machine is being waited on rather than showing a dead pane.
-  if (remote) status("asking " + root.split(":")[0] + "…");
+  if (selected.kind === "remote") status("connecting via " + selected.host + "…");
   let d;
   try { d = await j(`/api/list?root=${encodeURIComponent(root)}&path=${encodeURIComponent(rel)}`); }
   catch (err) {
@@ -940,11 +940,9 @@ async function open(root, rel) {
   // never said which disk or which machine; the resolved path does, and it is
   // selectable so it can be pasted into a shell.
   const chip = d.root_kind === "remote"
-    ? `<span class="badge b-info">${esc(d.root_host || "remote")}</span>`
+    ? `<span class="badge b-info" title="SSH access host">via ${esc(d.root_host)}</span>`
     : `<span class="badge b-local">local</span>`;
-  const full = d.root_kind === "remote"
-    ? `${esc(d.root_host)}:${esc(d.abspath || d.root_path)}`
-    : esc(d.abspath || d.root_path);
+  const full = esc(d.abspath || d.root_path);
   // WHAT KIND OF TREE, said once for the listing: the rows below are OA
   // libraries, or store directories, or manifests, or scratch -- and the same
   // directory name is each of those in a different tree.
@@ -969,7 +967,7 @@ async function open(root, rel) {
                  + (parts.length ? parts[parts.length - 1] : root);
 
   ENTRIES = d.entries;
-  REMOTE_INFO = d.host ? ` · ${d.host}${d.cached ? " (cached)" : ""}` : "";
+  REMOTE_INFO = d.host ? ` · via ${d.host}${d.cached ? " (cached)" : ""}` : "";
   MC = d.mc || null;
   MC_ART = null;
   MC_TRACE = null;
@@ -1304,8 +1302,8 @@ async function view(rel) {
         // No cell/layer summary: that needs the WHOLE stream, and pulling a
         // layout to count its cells is exactly what the remote render avoids.
         body = gdsActions(d, rel) + `<div id="gdsrender"></div>` +
-          `<p class="muted">${kb(d.size)} on ${esc(d.host)}. Rendered on the
-             cluster &mdash; only the PNG crosses the wire.</p>`;
+          `<p class="muted">${kb(d.size)} in ${d.shared_fs ? "shared cluster storage" : "cluster storage"}.
+             PNG previews and interactive KLayout run via ${esc(d.host)}.</p>`;
       } else if (!g) {
         body = `<p class="muted">Binary file &mdash; no preview.
           <a href="${raw}" target="_blank">Download</a> (${kb(d.size)}).</p>`;
@@ -2204,14 +2202,9 @@ function wireTrackMap() {
 // this GDS came from a DRC run at all.
 function gdsActions(d, rel) {
   const sc = d.sidecars || {};
-  // The handoff needs a real local file; a cluster layout has none, and
-  // there is no klayout binary on the cluster either. Say which, rather than
-  // offering a button that cannot work.
-  const kl = d.remote
-    ? `<button disabled title="the layout is on ${esc(d.host)} — KLayout needs a local file">Open in KLayout</button>`
-    : d.klayout
-    ? `<button id="btn-klayout">Open in KLayout</button>`
-    : `<button disabled title="KLayout is not installed on this machine">Open in KLayout</button>`;
+  const kl = d.klayout
+    ? `<button id="btn-klayout"${d.remote ? ` title="Run KLayout on ${esc(d.host)} over SSH"` : ""}>Open in KLayout</button>`
+    : `<button disabled title="${d.remote ? "Cluster KLayout needs WSLg or a local X11 display and SSH" : "KLayout is not installed on this machine"}">Open in KLayout</button>`;
   const side = d.remote ? "" :
     `<p class="muted">sidecars:
       ${sc.lyp ? "layer map" : "<b>no layer map</b> (unnamed layers)"} &middot;
@@ -2919,24 +2912,28 @@ class Handler(BaseHTTPRequestHandler):
         kind = model.kind_of_name(rel)
         out = {"kind": kind, "size": 0, "truncated": False, "shown": 0,
                "text": "", "parsed": None, "rows": [], "remote": True,
-               "host": root.host}
+               "host": root.host, "shared_fs": root.fs != root.host}
         if kind in ("image", "svg", "html"):
             # fetched as bytes by /f/, exactly like a local one
             return self._json(out)
         if kind == "wave":
             return self._api_wave_remote(q, root, rel, out)
+        is_gds = kind == "binary" and rel.lower().endswith(".gds")
         try:
-            raw, trunc, size = cluster.fetch(root.host, root.path, rel)
+            raw, trunc, size = cluster.fetch(root.host, root.path, rel,
+                                              budget=0 if is_gds else cluster.FETCH_BUDGET)
         except cluster.RemoteError as exc:
             return self._err(503, "cluster: %s" % exc)
         out.update(size=size, truncated=trunc, shown=len(raw))
         if kind == "binary":
-            if rel.lower().endswith(".gds"):
+            if is_gds:
                 # No summary: a GDS record walk needs the WHOLE stream, and
                 # pulling a layout to count its cells is precisely what the
                 # remote render exists to avoid.
                 out["gds"] = None
                 out["remote_gds"] = True
+                out["truncated"] = False  # The layout pane shows metadata by design.
+                out["klayout"] = cluster.klayout_available()
                 out["cost"] = estimate.cost("render", "remote", size)
             return self._json(out)
         text = raw.decode("utf-8", "replace")
@@ -3458,16 +3455,27 @@ class Handler(BaseHTTPRequestHandler):
         return self._bytes(p)
 
     def _api_klayout(self):
-        """Hand the selected layout to the KLayout GUI. The one exec."""
+        """Open a local layout, or forward the cluster's KLayout window."""
         try:
             body = self._body()
         except ValueError as exc:
             return self._err(400, str(exc))
         q = {"root": [body.get("root") or ""], "path": [body.get("path") or ""]}
-        _root, abspath = self._resolve(q)          # same confinement as GET
-        if not abspath.lower().endswith(".gds"):
+        try:
+            remote = self._root_of(q).kind == "remote"
+            root, path = (rootsmod.resolve_remote(self.roots, q["root"][0], q["path"][0])
+                          if remote else self._resolve(q))
+        except ValueError as exc:
+            return self._err(403, str(exc))
+        if not path.lower().endswith(".gds"):
             return self._err(400, "not a layout")
-        got = tools.open_in_klayout(abspath)
+        if remote:
+            try:
+                cluster.open_in_klayout(root.host, root.path, path)
+            except cluster.RemoteError as exc:
+                return self._json({"ok": False, "error": str(exc)})
+            return self._json({"ok": True, "error": None})
+        got = tools.open_in_klayout(path)
         return self._json({"ok": got["ok"], "error": got["error"]})
 
     def _file_bytes(self, tail):

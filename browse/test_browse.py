@@ -1129,6 +1129,53 @@ def test_the_exec_route_refuses_a_cross_site_post():
     del socket
 
 
+def test_cluster_gds_opens_on_its_host_without_fetching_the_stream():
+    import http.client
+    from unittest.mock import patch
+
+    srv = _live_server()
+    port = srv.server_address[1]
+    keep = server.Handler.roots
+    server.Handler.roots = [rootsmod.Root("cluster", "~/work", "remote", "asic7", fs="shared-home")]
+
+    def request(method, route, path=None, origin=None):
+        with_headers = {"Content-Type": "application/json"}
+        if origin:
+            with_headers["Origin"] = origin
+        body = None if path is None else json.dumps({"root": "cluster", "path": path})
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(method, route, body=body, headers=with_headers)
+            response = conn.getresponse()
+            raw = response.read()
+            return response.status, json.loads(raw) if response.status == 200 else raw
+        finally:
+            conn.close()
+
+    try:
+        with patch.object(cluster, "fetch", return_value=(b"", True, 7000000)) as fetch, \
+             patch.object(cluster, "klayout_available", return_value=True), \
+             patch.object(cluster, "open_in_klayout") as launch:
+            status, pane = request("GET", "/api/file?root=cluster&path=block.gds")
+            assert status == 200 and pane["klayout"] and pane["shown"] == 0, pane
+            assert pane["shared_fs"] and pane["host"] == "asic7", pane
+            fetch.assert_called_once_with("asic7", "~/work", "block.gds", budget=0)
+            route = "/api/klayout"
+            assert request("POST", route, "block.gds", "http://elsewhere")[0] == 403
+            assert request("POST", route, "../escape.gds")[0] == 403
+            assert request("POST", route, "block.log")[0] == 400
+            launch.assert_not_called()
+            assert request("POST", route, "dir/block.gds") == (200, {"ok": True, "error": None})
+            launch.assert_called_once_with("asic7", "~/work", "dir/block.gds")
+            launch.side_effect = cluster.RemoteError("SSH did not forward a display")
+            assert request("POST", route, "block.gds")[1] == {
+                "ok": False, "error": "SSH did not forward a display"}
+    finally:
+        server.Handler.roots = keep
+        srv.shutdown()
+        srv.server_close()
+
+
 def _live_server():
     """A real socket on a random port, in a thread the caller shuts down."""
     import threading

@@ -45,7 +45,7 @@ reads no repository files.
 
 | …do this | …do this in the browser |
 |---|---|
-| look at a layout | click a `.gds`. A local stream renders here; a cluster stream renders **on the cluster** and only the picture comes back. A `.lyrdb` beside it overlays the DRC markers; on Windows, **KLayout** opens the real thing |
+| look at a layout | click a `.gds`. **Render** shows a PNG preview. **Open in KLayout** opens an interactive window. For a cluster layout, both tools run on the cluster and the GDS stays there. KLayout loads the adjacent layer map and DRC markers when present |
 | compare two layouts | open one `.gds` and pick the other under **XOR**: same shapes, same shapes at different coordinates, or genuinely different |
 | look at a simulation | click a `.psf` or nutascii file: tran/dc/ac/noise/stb/op, re-plotted as you zoom; Monte Carlo runs show the band across iterations. Needs the port's own transient reader; a port without one says so |
 | look at a filter response | click a response JSON (`frequency_hz` + `transfer`): transmission in dB and the phase against wavelength, with the scored evaluations beside it |
@@ -120,6 +120,21 @@ port's deployment notes already set up: the ssh alias for the host and, for a
 cluster render, a Python with matplotlib there (miniforge by default, or the
 interpreter the port's `renderer.python` names).
 
+**Interactive cluster layouts.** On Windows, **Open in KLayout** uses the
+default WSL distribution, WSLg, and its `ssh` configuration. On an X11 desktop
+it uses the system `ssh`. The host must allow SSH X11 forwarding. A **via**
+label names the SSH access host for the filesystem. KLayout
+opens in viewer mode on the selected cluster host and displays its window
+over SSH. Close the window to end that SSH session.
+
+KLayout must be on the cluster's `PATH` or installed in the shared home
+directory at `~/.local/share/spec2si/klayout`. For example, from an ASIC host
+with Miniforge installed, create the environment with this command.
+
+```bash
+~/miniforge3/bin/mamba create -c conda-forge -p ~/.local/share/spec2si/klayout klayout=0.30.13
+```
+
 ## When something looks wrong
 
 | You see | What it means / what to do |
@@ -127,6 +142,7 @@ interpreter the port's `renderer.python` names).
 | *the page is stale* | it compares its build id with the server's — reload |
 | the hub says *older build* | that repo's browser runs older code than this installation — restart it; if it persists, the port needs re-vendoring |
 | *renderer not found* | the port keeps its renderer at neither conventional path — declare it in `roots.json` |
+| *SSH did not forward a display* | check WSLg on Windows, or `DISPLAY` on X11, and confirm the selected cluster host allows SSH X11 forwarding |
 | *the renderer needs ONE top cell* | the stream has zero or several unreferenced structures (tool metadata such as KLayout's context structure is already ignored) — the stream itself needs fixing |
 | *the declared renderer python … is not on <host>* | the `renderer.python` path does not exist on that host |
 | *not in this checkout's record* on a store directory | pull this checkout before treating it as an orphan |

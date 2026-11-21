@@ -46,9 +46,14 @@ Usage:
   python3 cluster.py <host> <root> [rel]
 """
 import base64
+from collections import deque
 import hashlib
 import json
 import os
+import queue
+import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -434,6 +439,48 @@ emit(kind="render", size=len(png), gds_size=size, python=py,
 '''
 
 
+_PY_KLAYOUT = _PY_RESOLVE + r'''
+import shutil, subprocess, tempfile
+
+root, target = resolve()
+if not target.lower().endswith(".gds") or not os.path.isfile(target):
+    emit(kind="error", error="no GDS file at the selected cluster path")
+if not os.environ.get("DISPLAY"):
+    emit(kind="error", error="SSH did not forward a display; check X11 forwarding and WSLg on Windows")
+
+app = os.path.expanduser("~/.local/share/spec2si/klayout/bin/klayout")
+if not os.access(app, os.X_OK):
+    app = shutil.which("klayout") or shutil.which("klayout_app")
+if not app:
+    emit(kind="error", error="KLayout GUI is missing on this host; see Browse your results for setup")
+
+cmd = [app, "-ne", "-nc", "-rx", target]
+for flag, path in (("-l", os.path.splitext(target)[0] + ".lyp"),
+                   ("-m", os.path.join(os.path.dirname(target), "DRC_RES.lyrdb"))):
+    sidecar = os.path.realpath(path)
+    if os.path.commonpath([root, sidecar]) == root and os.path.isfile(sidecar):
+        cmd.extend([flag, sidecar])
+
+env = dict(os.environ, QT_QPA_PLATFORM="xcb", QT_X11_NO_MITSHM="1")
+with tempfile.TemporaryFile() as log:
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
+        proc.wait(timeout=1.5)
+    except subprocess.TimeoutExpired:
+        # Keep the SSH session alive while the viewer is open.
+        print(json.dumps({"schema": 1, "kind": "klayout"}), flush=True)
+        proc.wait()
+        sys.exit(0)
+    except OSError as exc:
+        emit(kind="error", error=str(exc))
+    log.seek(0, os.SEEK_END)
+    log.seek(max(0, log.tell() - 600))
+    detail = log.read().decode("utf-8", "replace").strip()
+    emit(kind="error", error="KLayout exited during startup (%d)%s" %
+         (proc.returncode, ": " + detail if detail else ""))
+'''
+
+
 #: The transient reader, run on the cluster from source we ship.
 #:
 #: The source arrives base64-encoded in ONE line, because `_script` refuses a
@@ -598,6 +645,74 @@ def render(host, root_path, rel, timeout=RENDER_TIMEOUT, renderer_rel=None,
     return (base64.b64decode(data.get("b64") or ""),
             {"python": data.get("python"), "renderer": data.get("renderer"),
              "size": data.get("size"), "gds_size": data.get("gds_size")})
+
+
+def klayout_available():
+    """Whether this machine can attempt a forwarded KLayout window."""
+    if os.name == "nt":
+        return shutil.which("wsl.exe") is not None
+    return bool(os.environ.get("DISPLAY") and shutil.which("ssh"))
+
+
+def open_in_klayout(host, root_path, rel, timeout=DEFAULT_TIMEOUT):
+    """Open a cluster file in the cluster's KLayout via a separate X11 session."""
+    if not klayout_available():
+        raise RemoteError("Cluster KLayout needs WSLg on Windows, or an X11 display and SSH")
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", host):
+        raise RemoteError("invalid SSH host for KLayout")
+
+    script = _script(_PY_KLAYOUT, BROWSE_ROOT=root_path, BROWSE_REL=rel)
+    cmd = (["wsl.exe", "--exec"] if os.name == "nt" else []) + [
+        "ssh", "-T", "-X", "-S", "none",
+        "-o", "ForwardAgent=no", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+        "-o", "ClearAllForwardings=yes", host, "bash", "-s",
+    ]
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError as exc:
+        raise RemoteError(str(exc)) from exc
+
+    ready = queue.Queue()
+
+    def watch():
+        tail = deque(maxlen=4)
+        with proc.stdout:
+            for raw in proc.stdout:
+                line = raw.decode("utf-8", "replace").strip()
+                if line.startswith("{"):
+                    try:
+                        response = json.loads(line)
+                    except ValueError:
+                        response = {}
+                    if isinstance(response, dict) and response.get("schema") == 1:
+                        if response.get("kind") in ("error", "klayout"):
+                            ready.put(response)
+                            # The remaining X11 session lasts as long as the window.
+                            for _line in proc.stdout:
+                                pass
+                            proc.wait()
+                            return
+                if line:
+                    tail.append(line)
+        code = proc.wait()
+        ready.put({"kind": "error", "error": "SSH exited (%d)%s" %
+                   (code, ": " + " ".join(tail)[-600:] if tail else "")})
+
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        with proc.stdin:
+            proc.stdin.write(script.encode("utf-8"))
+    except BrokenPipeError:
+        pass  # The output reader reports the connection failure.
+    try:
+        result = ready.get(timeout=timeout)
+    except queue.Empty:
+        proc.kill()
+        raise RemoteError("SSH did not confirm KLayout startup in %g seconds" % timeout)
+    if result.get("kind") == "error":
+        raise RemoteError(result.get("error") or "KLayout did not start")
 
 
 def wave(host, root_path, rel, reader_src, view=None, budget=WAVE_BUDGET,
