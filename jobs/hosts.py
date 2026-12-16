@@ -43,8 +43,14 @@ except ImportError:                          # direct-script fallback
 #: opportunity. asic5 is absent because it has been down for weeks.
 #: Override with ASIC_HOSTS="asic7 asic8" for a campaign that should stay
 #: inside a subset.
+#:
+#: sdr1 (added 2026-12-16) is LAST: it has the toolchain (same /u mounts,
+#: i9-10940X, 28 threads, 125 GB) but it is the SDR lab's desktop, with people
+#: at the console and a USRP on a second NIC. It has no calibration yet, so
+#: it scores the neutral 1.0 and wins only when it is the idlest host by
+#: free threads; ASIC_HOSTS without it keeps a campaign off it.
 CANDIDATES = ("asic6", "asic10", "asic9", "asic8", "asic7", "asic2",
-              "asic1", "asic3", "asic4", "asicdesign", "pmos")
+              "asic1", "asic3", "asic4", "asicdesign", "pmos", "sdr1")
 
 #: A host with less than this many free threads is not worth launching on:
 #: below it the new job mostly fights whatever is already there.

@@ -267,7 +267,7 @@ _NOT_CELLS = {"const", "common", "docs", "results", "work", "analysis",
 _CLUSTER_RE = re.compile(
     r"\bssh\s|\bscp\s|\brsync\s"                    # a transport verb
     r"|\basic(?:10|[1-9])\b"                        # the compute hosts
-    r"|\bexxact\b|\bdgx-spark\b"
+    r"|\bexxact\b|\bdgx-spark\b|\bsdr1\b"           # sdr1: the SDR lab desktop
     r"|\.inst\.bnl\.gov\b"                          # the site domain
     r"|\b(?:calibre|pegasus|virtuoso|spectre|innovus|genus|strmout|qrc)\b"
     r"|sync[/\\](?:push|pull)")

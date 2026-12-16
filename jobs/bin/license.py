@@ -48,6 +48,12 @@ FEATURES = {
     "interconnect": ("lumerical_gui", "7192@"),
     "lumerical_gui": ("lumerical_gui", "7192@"),
     "lumerical_solve": ("lumerical_solve", "7192@"),
+    # Conformal LEC, confirmed 2026-11-16 via lmstat -f on 7183@iolicense2:
+    # ONE seat each of Conformal_Asic (L) and Conformal_Ultra (XL). `lec -xl`
+    # holds both, so "lec" names the XL seat, which gates an XL run.
+    "lec": ("Conformal_Ultra", "7183@"),
+    "conformal_xl": ("Conformal_Ultra", "7183@"),
+    "conformal_l": ("Conformal_Asic", "7183@"),
 }
 
 #: Where the tool env names its license servers. ANSYSLMD_LICENSE_FILE is
