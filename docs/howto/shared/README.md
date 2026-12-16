@@ -4,7 +4,7 @@ genre: overview
 status: active
 area: top
 owner: soumyajit
-updated: 2026-10-15
+updated: 2026-12-16
 summary: The task-shaped pages that are true on every process node, vendored byte-identically into each port. Links out only; anything that names a tool, a deck or a PDK path belongs in the port's own how-to index beside this one.
 -->
 
@@ -25,6 +25,7 @@ into a repo, and how a new node is stood up.
 | vendor the shared core, or read the drift gate | [vendoring](vendoring.md) |
 | stand up a new process port | [add-a-process-node](add-a-process-node.md) |
 | browse results — layouts, waveforms, spectra, Markdown, the design record and the cluster — in this port, or every port at once through the hub | [browse-your-results](browse-your-results.md) |
+| choose the simulator and its mode for a bench — device coverage, licence cost, speed, and the gate a switch needs | [choose-the-simulator](choose-the-simulator.md) |
 
 ## What is deliberately NOT here
 
@@ -37,6 +38,11 @@ because of it:
 - PyCell versus SKILL device generators
 - Spectre model paths, corner names, rule-deck hashes
 - the designs themselves
+
+The one exception is the simulator choice: the engines and the licence pools
+are the SITE's, the same for every port, so the decision and the measured
+facts are shared (choose-the-simulator). Which engine each bench of a port
+uses, and the gates behind it, stay the port's: `analog/specs/simulators.json`.
 
 So a port's index lists **both**: these shared pages, and its own.
 

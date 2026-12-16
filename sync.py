@@ -133,6 +133,8 @@ FILES = [
      "docs/howto/shared/add-a-process-node.md"),
     ("docs/howto/shared/browse-your-results.md",
      "docs/howto/shared/browse-your-results.md"),
+    ("docs/howto/shared/choose-the-simulator.md",
+     "docs/howto/shared/choose-the-simulator.md"),
     # The routing core, phase 1: pure geometry and the tier-1 audit engine.
     # Shared under the same seam as the IR solver -- no PDK API, no deck, no
     # PCell, only numbers a caller's `rules` object hands in. The proof the
@@ -313,6 +315,16 @@ FILES = [
     # host (sdr1) had to be added by hand to each. What is one port's own --
     # its tool wrapper, PDK pin, work area -- is its deployment/bnl/PORT.md.
     ("site/CLUSTER.md", "deployment/bnl/CLUSTER.md"),
+    # The simulator choice: the site's measured facts (what each engine and
+    # mode passes and what it checks out of which licence pool) and the one
+    # reader every bench asks. A port's choices per bench, and the gates
+    # behind them, are its own analog/specs/simulators.json -- never vendored.
+    # Measured 2026-12-16: Spectre X holds 6 tokens in EACH of two pools, a
+    # fact an archived note had wrong and two sessions had to rediscover.
+    ("simsel/__init__.py", "simsel/__init__.py"),
+    ("simsel/choose.py", "simsel/choose.py"),
+    ("simsel/simulators.json", "simsel/simulators.json"),
+    ("simsel/test_choose.py", "simsel/test_choose.py"),
     # Opt-in integration sources only. Vendoring does not activate hooks.
     ("integrations/cluster_jobs/__init__.py", "integrations/cluster_jobs/__init__.py"),
     ("integrations/cluster_jobs/hook.py", "integrations/cluster_jobs/hook.py"),

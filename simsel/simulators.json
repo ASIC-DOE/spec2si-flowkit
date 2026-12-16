@@ -1,0 +1,49 @@
+{
+ "schema": 1,
+ "note": "SITE facts about the simulators every port can reach: what each engine/mode passes on the command line and what it checks out of which licence pool, with when and how that was measured. Vendored from spec2si-flowkit (simsel/simulators.json); edit it there. A port's choice per bench, and the gates that justify a choice, are the port's analog/specs/simulators.json. Guide: docs/howto/shared/choose-the-simulator.md. tokens: null means NOT MEASURED -- measure it (lmstat -a while one job of that mode runs alone) before relying on it.",
+ "pools": {
+  "Virtuoso_Multi_mode_Simulation": {"server": "7183@", "issued": 54, "seen": "2026-12-16, lmstat -a on asic6", "shared_by": "Spectre plain, APS and Spectre X alike, and every other Cadence simulation user on the site"},
+  "Spectre_X_MMSIM_Lk": {"server": "7183@", "issued": 42, "seen": "2026-12-16, lmstat -a on asic6", "shared_by": "Spectre X only, and NOT instead of Virtuoso_Multi_mode_Simulation: a Spectre X job holds both"},
+  "lumerical_gui": {"server": "7192@", "issued": 1, "seen": "2026-09-25, lmstat -a (spec2si-aim WP3)", "shared_by": "a batch INTERCONNECT run"},
+  "lumerical_solve": {"server": "7192@", "issued": 1, "seen": "2026-09-25, lmstat -a (spec2si-aim WP3)", "shared_by": "a Lumerical solve"}
+ },
+ "engines": {
+  "spectre": {
+   "what": "Cadence Spectre 25.1 (/u/cad/cds/SPECTRE251), through the port's PDK environment wrapper",
+   "modes": {
+    "plain": {"args": [], "tokens": {"Virtuoso_Multi_mode_Simulation": 1},
+              "measured": "2026-12-16: one checkout of 1 per job (lmstat -a, three tsense benches on asic6)",
+              "use": "schematic and small decks; the reference every other mode is gated against"},
+    "aps_mt2": {"args": ["+aps", "+mt=2"], "tokens": {"Virtuoso_Multi_mode_Simulation": 4},
+                "measured": "2026-12-16: APS Base 2 + APS Multi-core 2 for one +mt=2 job (lmstat -a, asic6)",
+                "use": "extracted decks when Spectre X tokens are short"},
+    "aps_mt4": {"args": ["+aps", "+mt=4"], "tokens": null,
+                "measured": null,
+                "use": "the setting adc_tile_bench / vco_tune hard-code for post-layout decks; its token count is unmeasured"},
+    "x_cx_mt4": {"args": ["+preset=cx", "+mt=4"], "tokens": {"Virtuoso_Multi_mode_Simulation": 6, "Spectre_X_MMSIM_Lk": 6},
+                 "measured": "2026-12-16: Spectre X Base 3 + Multi-core 3 from EACH pool for one job (lmstat -a, asic6); a second concurrent job queued",
+                 "speed": "2026-12-16, ep_d4_tsense full, extracted CCO pair, SS -40 C: 4 min 47 s against 2 h 44 min plain (34x) -- about 5.7x fewer token-hours",
+                 "use": "extracted or long transient decks; check both pools first"}
+   }
+  },
+  "ngspice": {
+   "what": "the spec2si ngspice fork (github.com/mandalsoumyajit/ngspice, branch ltspice-extensions): Spectre PDK decks translated by spectre2ngspice, KLU, PSS/HB, OSDI",
+   "coverage": "the fork's docs/pdk/README.md is the authority on which device families of which kit are validated against Spectre 25.1, and which run only through a refit / surrogate workaround (TSMC 28 nm core and 1.8 V IO: TMI2 models)",
+   "modes": {
+    "default": {"args": [], "tokens": {}, "measured": "open source: no licence", "use": "every device of the deck on the fork's validated list, AND a passing gate for the bench family"}
+   }
+  },
+  "josim": {
+   "what": "JoSIM (superconducting SFQ circuits), spec2si-seeqc's fork",
+   "coverage": "spec2si-seeqc docs/josim-*.md",
+   "modes": {"default": {"args": [], "tokens": {}, "measured": "open source: no licence", "use": "every SFQ / Josephson-junction circuit"}}
+  },
+  "lumerical": {
+   "what": "Ansys Lumerical 2025.1 (photonic circuits and solvers), spec2si-aim",
+   "modes": {
+    "interconnect": {"args": [], "tokens": {"lumerical_gui": 1}, "measured": "2026-09-25, lmstat -a (spec2si-aim WP3)", "use": "photonic circuit simulation; ONE seat on the site"},
+    "solve": {"args": [], "tokens": {"lumerical_solve": 1}, "measured": "2026-09-25, lmstat -a (spec2si-aim WP3)", "use": "device solves; ONE seat on the site"}
+   }
+  }
+ }
+}
