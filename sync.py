@@ -306,6 +306,13 @@ FILES = [
     ("jobs/test_progress.py", "deployment/bnl/jobs/test_progress.py"),
     ("jobs/test_remote.py", "deployment/bnl/jobs/test_remote.py"),
     ("jobs/test_harness_can_fail.py", "deployment/bnl/jobs/test_harness_can_fail.py"),
+    # The site runbook, for the transport's reason: the hosts, the shared
+    # /u home, the licence servers and the tcsh login are the same for every
+    # port. By 2026-12-16 four ports carried four different CLUSTER.md files
+    # (two full runbooks, two port notes under the same name), and a new
+    # host (sdr1) had to be added by hand to each. What is one port's own --
+    # its tool wrapper, PDK pin, work area -- is its deployment/bnl/PORT.md.
+    ("site/CLUSTER.md", "deployment/bnl/CLUSTER.md"),
     # Opt-in integration sources only. Vendoring does not activate hooks.
     ("integrations/cluster_jobs/__init__.py", "integrations/cluster_jobs/__init__.py"),
     ("integrations/cluster_jobs/hook.py", "integrations/cluster_jobs/hook.py"),
