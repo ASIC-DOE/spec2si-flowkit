@@ -22,7 +22,7 @@
                 "use": "the setting adc_tile_bench / vco_tune hard-code for post-layout decks; its token count is unmeasured"},
     "x_cx_mt4": {"args": ["+preset=cx", "+mt=4"], "tokens": {"Virtuoso_Multi_mode_Simulation": 6, "Spectre_X_MMSIM_Lk": 6},
                  "measured": "2026-12-16: Spectre X Base 3 + Multi-core 3 from EACH pool for one job (lmstat -a, asic6); a second concurrent job queued",
-                 "speed": "2026-12-16, ep_d4_tsense full, extracted CCO pair, SS -40 C: 4 min 47 s against 2 h 44 min plain (34x) -- about 5.7x fewer token-hours",
+                 "speed": "2026-12-16, ep_d4_tsense full on the extracted CCO (spec2si-tsmc28 gate tsense-full-extracted-x-2026-12-16), SS -40 C: 4 min 47 s against 2 h 36 min plain (33x), same read to 0.0001 % -- 5.5x fewer Multi_mode token-hours, 2.7x fewer counting both pools",
                  "use": "extracted or long transient decks; check both pools first"}
    }
   },

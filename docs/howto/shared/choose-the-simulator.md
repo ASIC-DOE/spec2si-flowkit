@@ -38,9 +38,9 @@ on live in two tables, so that nothing here has to be rediscovered by the next s
 3. **Otherwise Spectre, sized to the deck.**
    - A schematic or small deck runs **plain**: 1 token, and the reference every other mode is gated against.
    - An extracted or long transient runs **Spectre X** (`x_cx_mt4`) or **APS**. Measured on 2026-12-16 on an
-     extracted CCO pair: Spectre X took 4 min 47 s against 2 h 44 min plain, for 12 tokens (6 from each of two pools)
-     against 1. That is about 5.7x FEWER token-hours, but 12 at once: check both pools before launching
-     (`--licences`).
+     extracted CCO (spec2si-tsmc28's first gate): Spectre X took 4 min 47 s against 2 h 36 min plain, the same read to
+     0.0001 %, for 12 tokens (6 from each of two pools) against 1. That is 5.5x fewer token-hours in the contended
+     Multi_mode pool and 2.7x fewer counting both, but 12 at once: check both pools before launching (`--licences`).
    - Several corners: run the deciding one first (usually SS), the rest after it reads clean. Three plain jobs in
      parallel for hours are a cost to everyone sharing the pool, too.
 4. **Leaving the reference takes a gate, recorded once.** Before a bench family's numbers on another engine or mode
