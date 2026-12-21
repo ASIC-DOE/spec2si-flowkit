@@ -384,3 +384,93 @@ def test_wide_landing_r2_site_pair_at_the_ceiling_is_legal():
     lone = [_r("VIA1", 0.05, 0.05, 0.1, 0.1, "a")]
     out = audit.via_wide_landing(R, site + lone)
     assert len(out) == 1 and "VIAx.R.2" in out[0]
+
+
+def _naive_components(shapes):
+    """The O(n^2) merge this module used until the grid replaced it."""
+    from routekit import geom
+    n = len(shapes)
+    find, union = geom.union_find(n)
+    for i in range(n):
+        ax1, ay1, ax2, ay2 = shapes[i][1:5]
+        for j in range(i + 1, n):
+            bx1, by1, bx2, by2 = shapes[j][1:5]
+            if (ax1 <= bx2 + 1e-9 and bx1 <= ax2 + 1e-9 and
+                    ay1 <= by2 + 1e-9 and by1 <= ay2 + 1e-9):
+                union(i, j)
+    return [find(i) for i in range(n)]
+
+
+def _partition(comp):
+    seen, out = {}, []
+    for c in comp:
+        out.append(seen.setdefault(c, len(seen)))
+    return out
+
+
+def test_the_grid_merge_gives_the_SAME_partition_as_the_double_loop():
+    """STOP **THIS IS AN OPTIMISATION OF A SIGNOFF GATE**, so the thing
+    that matters is that it changed nothing. `_merge_components` was
+    O(n^2) and is called on the REFERENCE set: the 4x ADC assembly hands
+    it 71,517 M1 rects, 2.56 billion overlap tests, ~130 s per call --
+    twenty minutes of a twenty-one minute build, silent while it ran.
+
+    Two rects that touch must share a grid cell, so the grid finds every
+    edge the double loop finds. Checked here on shapes chosen to exercise
+    what a grid can get wrong: touching-only-at-an-edge, touching only at
+    a CORNER, one rect spanning many cells, and coincident rects."""
+    import random
+    from routekit import audit as A
+    random.seed(3)
+    cases = []
+    # abutting chain, corner touch, a long spanner, duplicates
+    cases.append([("M1", 0.0, 0.0, 1.0, 1.0), ("M1", 1.0, 0.0, 2.0, 1.0),
+                  ("M1", 2.0, 0.0, 3.0, 1.0)])
+    cases.append([("M1", 0.0, 0.0, 1.0, 1.0), ("M1", 1.0, 1.0, 2.0, 2.0)])
+    cases.append([("M1", 0.0, 0.0, 100.0, 0.1)]
+                 + [("M1", float(k), 0.1, k + 0.5, 0.6) for k in range(60)])
+    cases.append([("M1", 0.0, 0.0, 1.0, 1.0)] * 5)
+    cases.append([("M1", 5.0, 5.0, 6.0, 6.0), ("M1", 50.0, 50.0, 51.0, 51.0)])
+    for _ in range(12):
+        n = random.randint(2, 60)
+        rects = []
+        for _k in range(n):
+            x1, x2 = sorted((round(random.uniform(0, 8), 2),
+                             round(random.uniform(0, 8), 2)))
+            y1, y2 = sorted((round(random.uniform(0, 8), 2),
+                             round(random.uniform(0, 8), 2)))
+            rects.append(("M1", x1, y1, x2, y2))
+        cases.append(rects)
+    # ...and one deliberately INVERTED rect: not valid input, but the two
+    # implementations must not disagree about it either
+    cases.append([("M1", 3.0, 4.0, 1.0, 2.0), ("M1", 0.5, 0.5, 3.5, 4.5)])
+    for k, sh in enumerate(cases):
+        got = _partition(A._merge_components(list(sh)))
+        want = _partition(_naive_components(list(sh)))
+        assert got == want, "case %d: %s" % (k, sh[:4])
+
+
+def test_the_near_index_never_misses_a_shape_within_reach():
+    """The spacing gate stopped scanning every reference shape and now
+    asks a grid which ones are within `reach`. That is only sound if the
+    grid is EXACT: a missed neighbour is a spacing violation that is
+    never reported, which is the silent direction."""
+    import random
+    from routekit import audit as A
+    random.seed(5)
+    sh = [("M1", round(random.uniform(0, 40), 3), round(random.uniform(0, 40), 3),
+           0.0, 0.0) for _ in range(300)]
+    sh = [(r[0], r[1], r[2], r[1] + round(random.uniform(0.02, 3.0), 3),
+           r[2] + round(random.uniform(0.02, 3.0), 3)) for r in sh]
+    idxs = list(range(len(sh)))
+    for reach in (0.0, 0.05, 0.5, 2.0):
+        idx = A._NearIndex(sh, idxs, reach)
+        for q in sh[:40]:
+            got = set(idx.query(q[1], q[2], q[3], q[4]))
+            want = set()
+            for j in idxs:
+                dx = max(sh[j][1] - q[3], q[1] - sh[j][3])
+                dy = max(sh[j][2] - q[4], q[2] - sh[j][4])
+                if dx <= reach + 1e-12 and dy <= reach + 1e-12:
+                    want.add(j)
+            assert want <= got, (reach, sorted(want - got)[:5])

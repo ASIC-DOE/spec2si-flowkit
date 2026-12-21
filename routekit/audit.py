@@ -272,6 +272,19 @@ def opens(rec, metals=None, via_met=None, contact=None):
             continue        # untagged geometry is not a net: dummy poly,
                             # implant bands and wells are floating by
                             # construction and have no connectivity to check
+        if isinstance(net, str) and net.startswith("__") and                 net.endswith("__"):
+            # ⛔ **AN OBSTRUCTION PLACEHOLDER IS NOT A NET EITHER.**
+            # `build._placed_child_metal` puts a placed macro's OBS on
+            # `__<cell>__` so a parent wire crossing it reads as the
+            # spacing violation it is -- and a generator that declares the
+            # vendor cells the same way, which it must or the audit cannot
+            # see them at all, then gets that obstruction reported back as
+            # a SPLIT NET. It is split by construction: a cell's internal
+            # metal is many unconnected islands, and there is nothing to
+            # join them to. Measured on `non_overlapping_clock_gen_2`:
+            # 3 blocking, all `OPEN __BUFFD*__`, stopping a route whose
+            # every real net was whole.
+            continue
 
         find, union = _union_find(len(shp))
         for i, a in enumerate(shp):
@@ -398,17 +411,70 @@ def _merge_components(shapes):
 
     `shapes` are rec-tuples `(layer, x1, y1, x2, y2, net)`. Returns a list
     of component ids parallel to `shapes`. This is the polygon merge the
-    signoff tool does before it measures anything."""
+    signoff tool does before it measures anything.
+
+    ⛔ **THIS WAS O(n^2) AND IT IS CALLED ON THE REFERENCE SET.** At the
+    device level `shapes` is a route -- a few hundred rects -- and the
+    double loop is free. One level up it is every published child's
+    interior: the 4x ADC assembly hands it **71,517 M1 rects**, which is
+    2.56 BILLION overlap tests for one call, ~130 s in Python, and the
+    gates call it once per layer. That was 20 minutes of a 21-minute
+    build, with no output while it ran.
+
+    The grid gives the SAME partition. Two rects that touch must share at
+    least one cell, so unioning within cells finds every edge the double
+    loop finds; `test_merge_components_grid` checks the two agree
+    partition-for-partition on real geometry.
+    """
     n = len(shapes)
     find, union = _union_find(n)
+    if n < 2:
+        return [find(i) for i in range(n)]
+    TOL = 1e-9
+    # A cell a few times the typical rect: big enough that a rect spans
+    # few cells, small enough that a cell holds few rects. Degenerate
+    # inputs (all-identical, all-huge) still land in one bucket and cost
+    # what the double loop cost -- never more.
+    ext = sorted(max(abs(r[3] - r[1]), abs(r[4] - r[2])) for r in shapes)
+    cell = ext[len(ext) // 2] * 4.0
+    if cell <= 0.0:
+        cell = 1e-3
+    grid = {}
     for i in range(n):
-        ax1, ay1, ax2, ay2 = shapes[i][1:5]
-        for j in range(i + 1, n):
-            bx1, by1, bx2, by2 = shapes[j][1:5]
-            # touching counts: a shared edge merges two rectangles
-            if (ax1 <= bx2 + 1e-9 and bx1 <= ax2 + 1e-9 and
-                    ay1 <= by2 + 1e-9 and by1 <= ay2 + 1e-9):
-                union(i, j)
+        x1, y1, x2, y2 = shapes[i][1:5]
+        # ⚠️ NORMALISED. A caller is not supposed to hand this an
+        # inverted rect, and one that does would land in NO cell and
+        # silently merge with nothing -- where the double loop still
+        # evaluated its (degenerate) overlap. Bucketing the normalised
+        # extent keeps the candidate set a superset of the old one, so
+        # the predicate below stays the only thing that decides.
+        if x2 < x1:
+            x1, x2 = x2, x1
+        if y2 < y1:
+            y1, y2 = y2, y1
+        gx0 = int((x1 - TOL) // cell)
+        gx1 = int((x2 + TOL) // cell)
+        gy0 = int((y1 - TOL) // cell)
+        gy1 = int((y2 + TOL) // cell)
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                grid.setdefault((gx, gy), []).append(i)
+    for bucket in grid.values():
+        m = len(bucket)
+        if m < 2:
+            continue
+        for a in range(m):
+            i = bucket[a]
+            ax1, ay1, ax2, ay2 = shapes[i][1:5]
+            for b in range(a + 1, m):
+                j = bucket[b]
+                if find(i) == find(j):
+                    continue
+                bx1, by1, bx2, by2 = shapes[j][1:5]
+                # touching counts: a shared edge merges two rectangles
+                if (ax1 <= bx2 + TOL and bx1 <= ax2 + TOL and
+                        ay1 <= by2 + TOL and by1 <= ay2 + TOL):
+                    union(i, j)
     return [find(i) for i in range(n)]
 
 
@@ -570,6 +636,64 @@ def via_crowded_enclosure(rules, rec, ref=(),
                                 got, o[5], max(dx, dy), wid, need))
                     break
     return out
+
+
+def via_cut_space(rules, rec, ref=(), cut_layers=ALL_CUTS):
+    """`VIAx.S.5` offline -- ARE TWO CUTS FAR ENOUGH APART?
+
+    ⛔ **THERE WAS NO CUT-TO-CUT SPACING GATE AT ALL.** Four via gates
+    here -- enclosure, crowded enclosure, wide landing, plates -- and
+    every one of them asks about a cut's relationship to METAL. Nothing
+    asked the simplest question there is: whether two cuts are too close
+    to each other. `non_overlapping_clock_gen_2` laid its M3 columns at
+    the 0.120 um pitch the metal rules allow, which puts the CUT edges
+    0.070 apart; that clears `VIAx.S.1`'s 0.070 floor exactly, so every
+    gate passed, and Calibre drew 4 x `VIAx.S.5`.
+
+    The rule is a PARALLEL RUN rule: it applies only when the two cuts
+    overlap on the perpendicular axis by more than the tier's threshold
+    (-0.040 um, so "very nearly level" counts). Two columns 0.120 apart
+    whose vias sit at DIFFERENT heights are legal, which is why 2 of the
+    3 close pairs in that cell were silent -- and why a gate that ignored
+    the parallel-run term would over-report and get switched off.
+
+    A tier with no `min_space_pair_um` is SKIPPED, not defaulted: the
+    card records that `VIAy`/`VIAz`/`VIAu`'s S.5 is a seal-ring rule that
+    does not apply to them.
+    """
+    fn = getattr(rules, "via_par_space", None)
+    if fn is None:
+        return []
+    allsh = list(rec) + list(ref)
+    out = []
+    for cut_layer in cut_layers:
+        try:
+            got = fn(cut_layer)
+        except (KeyError, ValueError):
+            got = None
+        if not got:
+            continue
+        space, par = got
+        cuts = [q for q in allsh if q[0] == cut_layer]
+        for i, a in enumerate(cuts):
+            for b in cuts[i + 1:]:
+                # gap on each axis; negative means they overlap
+                gx = max(a[1] - b[3], b[1] - a[3])
+                gy = max(a[2] - b[4], b[2] - a[4])
+                if gx >= gy:
+                    gap, run = gx, -gy
+                else:
+                    gap, run = gy, -gx
+                if run <= par + 1e-9:
+                    continue          # not facing each other
+                if gap < space - 1e-9:
+                    out.append(
+                        "CUTSP {} {}/{}: {:.4f} < {:.3f} @ ({:.3f},{:.3f}) "
+                        "-- parallel run {:.3f} > {:.3f}".format(
+                            cut_layer, a[5], b[5], gap, space,
+                            (a[1] + a[3]) / 2.0, (a[2] + a[4]) / 2.0,
+                            run, par))
+    return sorted(set(out))
 
 
 def via_wide_landing(rules, rec, ref=(), cut_layers=ALL_CUTS):
@@ -977,6 +1101,40 @@ def min_area(rules, rec, ref=(), layers=("M2", "M3", "M4")):
     return out
 
 
+class _NearIndex(object):
+    """Uniform grid over a subset of `shapes`, queried by expanded bbox.
+
+    Built for the spacing gate: it answers "which of these shapes could
+    be within `reach` of this box" without visiting the ones that cannot.
+    The cell is sized off `reach` so a query touches O(1) cells, and a
+    shape is registered in every cell it spans, so the answer is EXACT --
+    no shape within reach is ever missed.
+    """
+
+    def __init__(self, shapes, idxs, reach):
+        self._sh = shapes
+        self._reach = reach
+        self._cell = max(reach * 2.0, 0.5)
+        self._g = {}
+        c = self._cell
+        for j in idxs:
+            x1, y1, x2, y2 = shapes[j][1:5]
+            for gx in range(int(x1 // c), int(x2 // c) + 1):
+                for gy in range(int(y1 // c), int(y2 // c) + 1):
+                    self._g.setdefault((gx, gy), []).append(j)
+
+    def query(self, x1, y1, x2, y2):
+        c, r = self._cell, self._reach
+        out, seen = [], set()
+        for gx in range(int((x1 - r) // c), int((x2 + r) // c) + 1):
+            for gy in range(int((y1 - r) // c), int((y2 + r) // c) + 1):
+                for j in self._g.get((gx, gy), ()):
+                    if j not in seen:
+                        seen.add(j)
+                        out.append(j)
+        return out
+
+
 def spacing(rules, rec, ref=(), layers=("M1", "M2", "M3"), min_space=None,
             line_end=None, line_end_def=None):
     """Same-layer spacing over merged polygons. Returns a list of lines.
@@ -1027,6 +1185,16 @@ def spacing(rules, rec, ref=(), layers=("M1", "M2", "M3"), min_space=None,
             continue
         try:
             need = min_space(layer)
+        except Exception as exc:                            # noqa: BLE001
+            # Nothing can be measured without the plain minimum, so this
+            # one really is a skip -- and it SAYS so.
+            out.append(
+                "SKIP %s NOT CHECKED -- %s. No minimum spacing recorded, "
+                "so this layer was not measured at all; read the silence "
+                "as absent, never as clean."
+                % (layer, str(exc).split(" -- ")[0].strip('"')))
+            continue
+        try:
             need_le = line_end(layer)
             # ⚠️ TWO line-ends FACING EACH OTHER can carry a THIRD,
             # stricter number -- tsmc28's M2.S.12 wants 0.08 where S.7
@@ -1040,16 +1208,77 @@ def spacing(rules, rec, ref=(), layers=("M1", "M2", "M3"), min_space=None,
             # loud, never quietly weaker.
             _pair = getattr(rules, "line_end_pair_space", None)
             need_pair = _pair(layer) if _pair is not None else None
-        except Exception:                                   # noqa: BLE001
+        except Exception as exc:                            # noqa: BLE001
+            # ⛔⛔ **A MISSING LINE-END RULE USED TO THROW THE WHOLE LAYER
+            # AWAY.** The comment above has claimed since it was written
+            # that an incomplete line-end model is "loud, never quietly
+            # weaker", and for that whole time this was a bare
+            # `continue`: a layer with drawn shapes and no line-end entry
+            # was NOT CHECKED AT ALL -- **minimum included** -- and the
+            # caller got an empty list that reads exactly like clean.
+            #
+            # MEASURED 2026-09-09 on `sedc_passive_2_cal`: `M8` has no
+            # line-end entry in the card, so its spacing pass was
+            # skipped, and Calibre answered `M8.S.1` on a 0.365 um gap
+            # against a minimum of 0.400 that the card DOES record and
+            # this function already had in hand.
+            #
+            # ▶ So the missing rule now disables only ITSELF. The
+            # minimum and the wide-metal tiers still run, no edge is
+            # treated as a line end, and the shortfall is REPORTED
+            # rather than inferred from silence.
+            # `[[a-clean-gate-proves-nothing-until-it-has-been-made-to-fail]]`
+            need_le, need_pair = None, None
+            out.append(
+                "PARTIAL %s line-end NOT modelled -- %s. Minimum (%.3f) "
+                "and the wide-metal tiers still ran; a line-end "
+                "shortfall on this layer would NOT be reported."
+                % (layer, str(exc).split(" -- ")[0].strip('"'), need))
+        # ⚠️ With no line-end rule, `led` is set so that no edge is ever
+        # short enough to count as one -- `want` falls back to the plain
+        # minimum instead of to an invented number.
+        led = (line_end_def if line_end_def is not None
+               else (need_le if need_le is not None else -1.0))
+        no_le = need_le is None
+        if no_le:
+            need_le = need
+        # ⛔ **ENUMERATING A PAIR TO DISCARD IT IS STILL ENUMERATING IT.**
+        # This was `for i in all: for j in all:` with the ref-ref skip
+        # INSIDE the inner loop, so the 4x assembly's 71,517 M1 reference
+        # rects cost 2.56 billion iterations to reject 2.56 billion pairs.
+        # The kept set is exactly "at least one shape is drawn", so that
+        # is what is walked: drawn-drawn once each, then drawn-ref. With
+        # nothing drawn on a layer there is no pair at all and the layer
+        # is skipped outright -- which is the whole of a placement-only
+        # build, and was twenty minutes of it.
+        drawn = [i for i, f in enumerate(isref) if not f]
+        if not drawn:
             continue
-        led = line_end_def if line_end_def is not None else need_le
+        refs = [i for i, f in enumerate(isref) if f]
         comp = _merge_components(sh)
         worst = {}
-        for i in range(len(sh)):
+        # ⚠️ **AND THE REFS ARE LOOKED UP, NOT SCANNED.** drawn-against-ref
+        # is still |drawn| x |ref| if every ref is visited -- 2,000 route
+        # shapes against 71,517 published ones is 143 million pairs, which
+        # is the same wall one block further along. A pair can only be
+        # reported when `gap < want`, and `want` is bounded above by the
+        # widest rule this layer has, so a ref further than that from the
+        # drawn shape in EITHER axis cannot be reported and need not be
+        # visited. `reach` is that bound; the grid answers the query.
+        reach = max(need, need_le, need_pair or 0.0)
+        try:
+            for t in rules.wide_metal_tiers(layer):
+                reach = max(reach, t["space_um"])
+        except Exception:                                   # noqa: BLE001
+            pass
+        near = _NearIndex(sh, refs, reach)
+        for a in range(len(drawn)):
+            i = drawn[a]
             ax1, ay1, ax2, ay2 = sh[i][1:5]
-            for j in range(i + 1, len(sh)):
-                if isref[i] and isref[j]:
-                    continue            # the library's own geometry
+            # drawn-drawn once each, then the refs within `reach`. Union
+            # of the two IS the old loop's kept set, minus pairs that
+            # could not have been reported.
+            for j in drawn[a + 1:] + near.query(ax1, ay1, ax2, ay2):
                 same = comp[i] == comp[j]
                 bx1, by1, bx2, by2 = sh[j][1:5]
                 dx = max(bx1 - ax2, ax1 - bx2)
@@ -1122,8 +1351,19 @@ def spacing(rules, rec, ref=(), layers=("M1", "M2", "M3"), min_space=None,
                     if not _uncovered(gr, others):
                         continue        # the polygon fills its own gap
                 key = (comp[i], comp[j], round(gap, 4))
+                # !! **"line-end" HAS TO NAME A DISTINCT RULE OR IT NAMES
+                # NOTHING.** `want == need_le` is trivially true whenever
+                # the two values are EQUAL, and they are equal on exactly
+                # the families where the deck has no line-end rule and
+                # the card records ordinary spacing as governing -- `My`
+                # (M7.S.1) and `Mz` (M8.S.1). Reporting those as
+                # "line-end" cites a rule that layer has not got: the
+                # 0.365 um M8 gap this gate now catches is `M8.S.1`, the
+                # plain minimum, and Calibre says so.
+                distinct = not no_le and need_le != need
                 rule = ("notch" if same else
-                        ("line-end" if want == need_le else "space"))
+                        ("line-end" if (distinct and want == need_le)
+                         else "space"))
                 if key not in worst or gap < worst[key][0]:
                     worst[key] = (gap, want, rule, sh[i], sh[j])
         for gap, want, rule, a, b in sorted(worst.values()):
