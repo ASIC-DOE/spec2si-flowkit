@@ -44,6 +44,12 @@ tsmc28 `tech/process.py` already exposes; a consumer binds its own):
     via_pair_space(cut) -> um|None    via_rect_cut([cut]) -> (long, short)
     plate_proximity_rules() -> (..,)
 
+and MAY answer (absent means the rule is not modelled):
+
+    line_end_pair_space(layer) -> um|None
+    via_enclosure_for(cut, metal) -> (along, across)|None
+    via_par_space(cut) -> (space, parallel_run)|None
+
 `shorts`/`opens`/`run` take no rules object -- their one number, the
 tolerated gap, is an explicit argument: the caller states the metal
 spacing, this module never guesses one.
@@ -184,6 +190,106 @@ class NullSink(object):
         pass
 
 
+# ---- the index every gate looks its neighbours up in ----------------------
+#
+# ⛔ **EVERY PAIR OF SHAPES IS NOT A SEARCH STRATEGY.** Each gate below once
+# compared every shape with every other. On a route of a few hundred rects
+# that is free; on a drawn-metal capacitor array (76,909 rects, one net of
+# 33k, 28k cuts a via layer) `run` alone took 40+ minutes, and the via gates
+# longer, on every build.
+#
+# The index only PROPOSES. Each gate applies the same predicate it always
+# did to what comes back, so the rule that decides is unchanged, and
+# candidates come back in list order, so "the first pair" in a finding is
+# the same pair. `test_the_index_changes_no_finding` swaps in an index that
+# proposes everything and requires identical output.
+
+#: proposed past `reach`: the gates' own tolerances are 1e-6 um or finer
+_SLACK = 1e-5
+
+
+class _Grid(object):
+    """Which of these boxes could be within `reach` of that one?
+
+    Boxes are binned by SIZE as well as by place. Each goes to the level
+    whose cell is at least as large as it is, per axis, cells growing 4x a
+    level, so it sits in at most 2 x 2 cells however long it is. One uniform
+    grid cannot do that: a 50 um rail among 0.05 um via cuts either spans
+    thousands of small cells or drags every cut into one large one.
+    """
+
+    def __init__(self, boxes):
+        self._box = [(min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+                     for x1, y1, x2, y2 in boxes]
+        levels = {}
+        if self._box:
+            mid = len(self._box) // 2
+            base_x = max(sorted(b[2] - b[0] for b in self._box)[mid], 0.05)
+            base_y = max(sorted(b[3] - b[1] for b in self._box)[mid], 0.05)
+        for k, (x1, y1, x2, y2) in enumerate(self._box):
+            cx, cy, kx, ky = base_x, base_y, 0, 0
+            while x2 - x1 > cx:
+                cx, kx = cx * 4.0, kx + 1
+            while y2 - y1 > cy:
+                cy, ky = cy * 4.0, ky + 1
+            level = levels.get((kx, ky))
+            if level is None:
+                level = levels[(kx, ky)] = (cx, cy, {})
+            for gx in range(int(x1 // cx), int(x2 // cx) + 1):
+                for gy in range(int(y1 // cy), int(y2 // cy) + 1):
+                    level[2].setdefault((gx, gy), []).append(k)
+        self._levels = list(levels.values())
+
+    def query(self, x1, y1, x2, y2, reach=0.0, after=-1):
+        """Ascending positions `> after` of every box within `reach` of this
+        one on BOTH axes. A superset is allowed; a miss is not."""
+        r = reach + _SLACK
+        lx, ly = min(x1, x2) - r, min(y1, y2) - r
+        hx, hy = max(x1, x2) + r, max(y1, y2) + r
+        found = set()
+        for cx, cy, cells in self._levels:
+            gx0, gx1 = int(lx // cx), int(hx // cx)
+            gy0, gy1 = int(ly // cy), int(hy // cy)
+            if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > len(cells):
+                # a long query over a fine level: walk what is there instead
+                for (gx, gy), members in cells.items():
+                    if gx0 <= gx <= gx1 and gy0 <= gy <= gy1:
+                        found.update(members)
+                continue
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    members = cells.get((gx, gy))
+                    if members:
+                        found.update(members)
+        box = self._box
+        out = [k for k in found
+               if k > after and box[k][0] <= hx and box[k][2] >= lx
+               and box[k][1] <= hy and box[k][3] >= ly]
+        out.sort()
+        return out
+
+
+class _Layers(object):
+    """rec-tuples `(layer, x1, y1, x2, y2, net)` by layer, each layer indexed
+    the first time something asks."""
+
+    def __init__(self, shapes):
+        self._by, self._grid = {}, {}
+        for q in shapes:
+            self._by.setdefault(q[0], []).append(q)
+
+    def of(self, layer):
+        """This layer's shapes, in the order they were given."""
+        return self._by.get(layer, [])
+
+    def hits(self, layer, x1, y1, x2, y2, reach=0.0, after=-1):
+        """`_Grid.query` over this layer: positions into `of(layer)`."""
+        grid = self._grid.get(layer)
+        if grid is None:
+            grid = self._grid[layer] = _Grid([q[1:5] for q in self.of(layer)])
+        return grid.query(x1, y1, x2, y2, reach, after)
+
+
 def shorts(rec, gap, short_layers=None, via_met=None):
     """Different-net shapes on one layer must not touch (SHORT); all
     unmerged pairs -- same net or not -- must clear `gap` (NEAR); via
@@ -199,37 +305,46 @@ def shorts(rec, gap, short_layers=None, via_met=None):
     for ly, x1, y1, x2, y2, net in rec:
         by.setdefault(ly, []).append((x1, y1, x2, y2, net))
     sh, nr = {}, {}
+    grids = {}
+
+    def grid_of(ly):
+        if ly not in grids:
+            grids[ly] = _Grid([q[:4] for q in by.get(ly, ())])
+        return grids[ly]
+
+    reach = max(gap, 1e-6)
     for ly in short_layers:
         shp = by.get(ly, [])
+        grid = grid_of(ly)
         find, union = _union_find(len(shp))
+        close = []                  # classified only once every union is in
         for i, a in enumerate(shp):
-            for j in range(i + 1, len(shp)):
-                b = shp[j]
-                if a[4] != b[4]:
-                    continue
-                if (max(a[0] - b[2], b[0] - a[2]) <= 1e-6
-                        and max(a[1] - b[3], b[1] - a[3]) <= 1e-6):
-                    union(i, j)
-        for i, a in enumerate(shp):
-            for j in range(i + 1, len(shp)):
+            for j in grid.query(a[0], a[1], a[2], a[3], reach, i):
                 b = shp[j]
                 dx = max(a[0] - b[2], b[0] - a[2])
                 dy = max(a[1] - b[3], b[1] - a[3])
+                touch = dx <= 1e-6 and dy <= 1e-6
+                if touch and a[4] == b[4]:
+                    union(i, j)
                 if dx > gap - 1e-6 or dy > gap - 1e-6:
                     continue
-                touch = dx <= 1e-6 and dy <= 1e-6
-                key = (ly,) + tuple(sorted((str(a[4]), str(b[4]))))
-                if a[4] == b[4]:
-                    if not touch and find(i) != find(j):
-                        nr.setdefault(key, []).append((a, b))
-                elif touch:
-                    sh.setdefault(key, []).append((a, b))
-                else:
+                close.append((i, j, touch))
+        for i, j, touch in close:
+            a, b = shp[i], shp[j]
+            key = (ly,) + tuple(sorted((str(a[4]), str(b[4]))))
+            if a[4] == b[4]:
+                if not touch and find(i) != find(j):
                     nr.setdefault(key, []).append((a, b))
+            elif touch:
+                sh.setdefault(key, []).append((a, b))
+            else:
+                nr.setdefault(key, []).append((a, b))
     for vly, mls in via_met.items():
         for c in by.get(vly, ()):
             for ml in mls:
-                for m in by.get(ml, ()):
+                metal = by.get(ml, ())
+                for k in grid_of(ml).query(c[0], c[1], c[2], c[3]):
+                    m = metal[k]
                     if m[4] == c[4]:
                         continue
                     if (m[0] < c[2] - 1e-6 and c[0] < m[2] - 1e-6
@@ -287,27 +402,39 @@ def opens(rec, metals=None, via_met=None, contact=None):
             continue
 
         find, union = _union_find(len(shp))
+        # A connection is between one PAIR OF LAYERS that can make it: the
+        # same layer by touch, a cut or contact and its declared layers by
+        # overlap. So each such pair is searched, and no other.
+        lay = _Layers(shp)
+        where = {}                  # layer -> positions in `shp`, ascending
         for i, a in enumerate(shp):
-            for j in range(i + 1, len(shp)):
-                b = shp[j]
-                dx = max(a[1] - b[3], b[1] - a[3])
-                dy = max(a[2] - b[4], b[2] - a[4])
-                touch = dx <= 1e-6 and dy <= 1e-6
-                overlap = dx < -1e-6 and dy < -1e-6
-                la, lb = a[0], b[0]
-                conn = False
-                if la == lb and la in conductors:
-                    conn = touch
-                elif la in via_met and lb in via_met.get(la, ()):
-                    conn = overlap
-                elif lb in via_met and la in via_met.get(lb, ()):
-                    conn = overlap
-                elif la in contact and lb in contact[la]:
-                    conn = overlap
-                elif lb in contact and la in contact[lb]:
-                    conn = overlap
-                if conn:
-                    union(i, j)
+            where.setdefault(a[0], []).append(i)
+        layers = sorted(where)
+        for n, la in enumerate(layers):
+            for lb in layers[n:]:
+                same = la == lb
+                if not (same
+                        or (la in via_met and lb in via_met.get(la, ()))
+                        or (lb in via_met and la in via_met.get(lb, ()))
+                        or (la in contact and lb in contact[la])
+                        or (lb in contact and la in contact[lb])):
+                    continue
+                # ask from the side with fewer shapes
+                qa, qb = la, lb
+                if len(where[lb]) < len(where[la]):
+                    qa, qb = lb, la
+                for m, i in enumerate(where[qa]):
+                    a = shp[i]
+                    for k in lay.hits(qb, a[1], a[2], a[3], a[4],
+                                      1e-6 if same else 0.0,
+                                      m if same else -1):
+                        j = where[qb][k]
+                        b = shp[j]
+                        dx = max(a[1] - b[3], b[1] - a[3])
+                        dy = max(a[2] - b[4], b[2] - a[4])
+                        if (dx <= 1e-6 and dy <= 1e-6 if same
+                                else dx < -1e-6 and dy < -1e-6):
+                            union(i, j)
         comps = {}
         for i in range(len(shp)):
             comps.setdefault(find(i), []).append(i)
@@ -511,13 +638,13 @@ def via_enclosure(rules, rec, ref=(), cut_layers=ALL_CUTS, via_met=None):
     a legitimately pad-less via passes.
     """
     via_met = VIA_MET if via_met is None else via_met
-    allsh = list(rec) + list(ref)
+    lay = _Layers(list(rec) + list(ref))
     out = []
     for cut_layer in cut_layers:
         pair = via_met.get(cut_layer)
         if not pair:
             continue
-        cuts = [q for q in allsh if q[0] == cut_layer]
+        cuts = lay.of(cut_layer)
         if not cuts:
             continue
         _cut, e_along, e_across = rules.via_geometry(cut_layer)
@@ -535,9 +662,10 @@ def via_enclosure(rules, rec, ref=(), cut_layers=ALL_CUTS, via_met=None):
                 m_along, m_across = _pair_enc
             else:
                 m_along, m_across = e_along, e_across
-            sh = [q for q in allsh if q[0] == metal]
+            sh = lay.of(metal)
             for c in cuts:
-                cover = [(q[1], q[2], q[3], q[4]) for q in sh
+                over = [sh[k] for k in lay.hits(metal, c[1], c[2], c[3], c[4])]
+                cover = [(q[1], q[2], q[3], q[4]) for q in over
                          if (q[5] == c[5] or q[5] is None or c[5] is None)
                          and q[1] < c[3] - 1e-9 and c[1] < q[3] - 1e-9
                          and q[2] < c[4] - 1e-9 and c[2] < q[4] - 1e-9]
@@ -593,18 +721,19 @@ def via_crowded_enclosure(rules, rec, ref=(),
     lo, hi = cr["metal_width_gt_um"], cr["metal_width_le_um"]
     d1, prl, need = (cr["neighbour_space_lt_um"],
                      cr["parallel_run_gt_um"], cr["value_um"])
-    allsh = list(rec) + list(ref)
+    lay = _Layers(list(rec) + list(ref))
     out = []
     for cut in cut_layers:
         try:
             n = int(cut[3:])
         except ValueError:
             continue
-        for c in [q for q in allsh if q[0] == cut]:
+        for c in lay.of(cut):
             cx, cy = (c[1] + c[3]) / 2.0, (c[2] + c[4]) / 2.0
             for metal in ("M%d" % n, "M%d" % (n + 1)):
-                sh = [q for q in allsh if q[0] == metal]
-                host = [q for q in sh
+                sh = lay.of(metal)
+                under = [sh[k] for k in lay.hits(metal, cx, cy, cx, cy)]
+                host = [q for q in under
                         if q[1] - 1e-9 <= cx <= q[3] + 1e-9 and
                         q[2] - 1e-9 <= cy <= q[4] + 1e-9]
                 if not host:
@@ -613,7 +742,8 @@ def via_crowded_enclosure(rules, rec, ref=(),
                 wid = min(h[3] - h[1], h[4] - h[2])
                 if not (lo + 1e-9 < wid <= hi + 1e-9):
                     continue
-                for o in sh:
+                for k in lay.hits(metal, h[1], h[2], h[3], h[4], max(d1, 0.0)):
+                    o = sh[k]
                     if o is h or o[5] == h[5]:
                         continue
                     dx = max(o[1] - h[3], h[1] - o[3])
@@ -664,7 +794,7 @@ def via_cut_space(rules, rec, ref=(), cut_layers=ALL_CUTS):
     fn = getattr(rules, "via_par_space", None)
     if fn is None:
         return []
-    allsh = list(rec) + list(ref)
+    lay = _Layers(list(rec) + list(ref))
     out = []
     for cut_layer in cut_layers:
         try:
@@ -674,9 +804,11 @@ def via_cut_space(rules, rec, ref=(), cut_layers=ALL_CUTS):
         if not got:
             continue
         space, par = got
-        cuts = [q for q in allsh if q[0] == cut_layer]
+        cuts = lay.of(cut_layer)
         for i, a in enumerate(cuts):
-            for b in cuts[i + 1:]:
+            for j in lay.hits(cut_layer, a[1], a[2], a[3], a[4],
+                              max(space, 0.0), i):
+                b = cuts[j]
                 # gap on each axis; negative means they overlap
                 gx = max(a[1] - b[3], b[1] - a[3])
                 gy = max(a[2] - b[4], b[2] - a[4])
@@ -756,14 +888,14 @@ def via_wide_landing(rules, rec, ref=(), cut_layers=ALL_CUTS):
       straddling the edge of one of their own conductors -- which is what
       `via_enclosure` is for.
     """
-    allsh = list(rec) + list(ref)
+    lay = _Layers(list(rec) + list(ref))
     out = []
     for cut in cut_layers:
         try:
             n = int(cut[3:])
         except ValueError:
             continue
-        cuts = [c for c in allsh if c[0] == cut]
+        cuts = lay.of(cut)
         if not cuts:
             continue
         tier = rules.via_tier(cut)
@@ -785,24 +917,37 @@ def via_wide_landing(rules, rec, ref=(), cut_layers=ALL_CUTS):
             return (rl is not None and abs(max(cw, ch) - rl) < 1e-9 and
                     abs(min(cw, ch) - rs) < 1e-9)
 
-        def _group(seed, space, cuts=cuts):
-            """Every cut `seed` merges with at `space`, the way the deck's
-            `SIZE ... BY space/2` does: a CHAIN, not a radius. Four cuts in
-            a row at the ceiling are one merged region, and that row is a
-            construction the deck accepts (measured, `stub_bus_4sq100`)."""
-            grp, frontier = {id(seed): seed}, [seed]
-            while frontier:
-                a = frontier.pop()
-                for o in cuts:
-                    if id(o) in grp:
-                        continue
-                    if max(max(o[1] - a[3], a[1] - o[3]),
-                           max(o[2] - a[4], a[2] - o[4])) <= space + 1e-9:
-                        grp[id(o)] = o
-                        frontier.append(o)
-            return list(grp.values())
+        merged = {}                             # space -> (find, tallies)
 
-        for c in cuts:
+        def _group(seed, space, cuts=cuts, cut=cut, merged=merged,
+                   is_slot=_is_slot):
+            """`(cuts, squares, slots)` of every cut that `cuts[seed]` merges
+            with at `space`, the way the deck's `SIZE ... BY space/2` does: a
+            CHAIN, not a radius. Four cuts in a row at the ceiling are one
+            merged region, and that row is a construction the deck accepts
+            (measured, `stub_bus_4sq100`). The chains are the connected
+            components, so they are found once per `space` and looked up."""
+            if space not in merged:
+                find, union = _union_find(len(cuts))
+                for i, a in enumerate(cuts):
+                    for j in lay.hits(cut, a[1], a[2], a[3], a[4],
+                                      max(space, 0.0), i):
+                        o = cuts[j]
+                        if max(max(o[1] - a[3], a[1] - o[3]),
+                               max(o[2] - a[4], a[2] - o[4])) <= space + 1e-9:
+                            union(i, j)
+                groups = {}
+                for i, o in enumerate(cuts):
+                    groups.setdefault(find(i), {})[id(o)] = o
+                tallies = {}
+                for root, members in groups.items():
+                    sq = sum(1 for o in members.values() if not is_slot(o))
+                    tallies[root] = (len(members), sq, len(members) - sq)
+                merged[space] = (find, tallies)
+            find, tallies = merged[space]
+            return tallies[find(seed)]
+
+        for ci, c in enumerate(cuts):
             cx, cy = (c[1] + c[3]) / 2.0, (c[2] + c[4]) / 2.0
             # ⚠️⚠️ THE TIER IS THE SITE'S, AND THE SITE HAS TWO
             # CONDUCTORS: `(Mx wide AND Mx+1i) OR (Mx+1 wide AND Mxi)`.
@@ -811,9 +956,8 @@ def via_wide_landing(rules, rec, ref=(), cut_layers=ALL_CUTS):
             # measures.
             site = None
             for metal in (VIA_MET.get(cut) or ("M%d" % n, "M%d" % (n + 1))):
-                for s in allsh:
-                    if s[0] != metal:
-                        continue
+                for k in lay.hits(metal, cx, cy, cx, cy):
+                    s = lay.of(metal)[k]
                     if not (s[1] - 1e-9 <= cx <= s[3] + 1e-9 and
                             s[2] - 1e-9 <= cy <= s[4] + 1e-9):
                         continue
@@ -857,9 +1001,7 @@ def via_wide_landing(rules, rec, ref=(), cut_layers=ALL_CUTS):
                         ok = o
                         break
                     continue
-                g = _group(c, space)
-                sq = sum(1 for x in g if not _is_slot(x))
-                rect = len(g) - sq
+                _n, sq, rect = _group(ci, space)
                 if shape == "square" and sq >= o["count"]:
                     ok = o
                 elif shape == "rectangular" and rect >= o["count"]:
@@ -873,7 +1015,7 @@ def via_wide_landing(rules, rec, ref=(), cut_layers=ALL_CUTS):
                 continue
             widest = max([o.get("max_space_um") or 0.0
                           for o in opts] or [0.0])
-            g = _group(c, widest)
+            merging = _group(ci, widest)[0]
             out.append(
                 "WIDE {} {} @ ({:.3f},{:.3f}) net {} on a {:.2f} x {:.2f} "
                 "{} site ({}) -- {} cut(s) merge here, and this tier "
@@ -882,7 +1024,7 @@ def via_wide_landing(rules, rec, ref=(), cut_layers=ALL_CUTS):
                         site[1] if site else 0.0, site[2] if site else 0.0,
                         site[0] if site else "?",
                         "ungated" if thr is None else "both > %s" % thr,
-                        len(g),
+                        merging,
                         " or ".join(
                             "{}{} {}{}".format(
                                 o.get("count"),
@@ -936,7 +1078,7 @@ def via_plates(rules, rec, ref=(), cut_layers=("VIA1", "VIA2", "VIA3")):
       agree; for an L they do not, and this reads SHORTER, so it errs
       towards reporting.
     """
-    allsh = list(rec) + list(ref)
+    lay = _Layers(list(rec) + list(ref))
     tiers = rules.plate_proximity_rules()
     try:
         rl, rs = rules.via_rect_cut()
@@ -948,14 +1090,26 @@ def via_plates(rules, rec, ref=(), cut_layers=("VIA1", "VIA2", "VIA3")):
             n = int(cut[3:])
         except ValueError:
             continue
-        cuts = [r for r in allsh if r[0] == cut]
+        cuts = lay.of(cut)
         if not cuts:
             continue
         for metal in ("M%d" % n, "M%d" % (n + 1)):
-            sh = [r for r in allsh if r[0] == metal]
+            sh = lay.of(metal)
             if not sh:
                 continue
             comp = _merge_components(sh)
+            # the shapes under each cut's centre, and from them which cuts
+            # stand on each polygon
+            under, standing = [], {}
+            for c in cuts:
+                cx = (c[1] + c[3]) / 2.0
+                cy = (c[2] + c[4]) / 2.0
+                hit = [i for i in lay.hits(metal, cx, cy, cx, cy)
+                       if sh[i][1] - 1e-9 <= cx <= sh[i][3] + 1e-9 and
+                       sh[i][2] - 1e-9 <= cy <= sh[i][4] + 1e-9]
+                under.append(hit)
+                for i in hit:
+                    standing.setdefault(comp[i], set()).add(id(c))
             for tier in tiers:
                 wthr = tier.get("plate_min_width_um")
                 lthr = tier.get("plate_min_length_um")
@@ -969,7 +1123,9 @@ def via_plates(rules, rec, ref=(), cut_layers=("VIA1", "VIA2", "VIA3")):
                               sh[i][4] - sh[i][2]) > lthr + 1e-9]
                 if not plates:
                     continue
-                for c in cuts:
+                isplate = set(plates)
+                platemap = _Grid([sh[i][1:5] for i in plates])
+                for c, hit in zip(cuts, under):
                     cx = (c[1] + c[3]) / 2.0
                     cy = (c[2] + c[4]) / 2.0
                     cw, ch = c[3] - c[1], c[4] - c[2]
@@ -980,16 +1136,17 @@ def via_plates(rules, rec, ref=(), cut_layers=("VIA1", "VIA2", "VIA3")):
                         continue
                     # which polygon is this cut on, and is it ON a plate?
                     home, on_plate = None, False
-                    for i in range(len(sh)):
-                        if (sh[i][1] - 1e-9 <= cx <= sh[i][3] + 1e-9 and
-                                sh[i][2] - 1e-9 <= cy <= sh[i][4] + 1e-9):
-                            home = comp[i]
-                            if i in plates:
-                                on_plate = True
+                    for i in hit:
+                        home = comp[i]
+                        if i in isplate:
+                            on_plate = True
                     if home is None or on_plate:
                         continue
                     near = None
-                    for i in plates:
+                    # a plate further than `dmax` cannot be reported, so
+                    # only those within it are measured
+                    for k in platemap.query(cx, cy, cx, cy, max(dmax, 0.0)):
+                        i = plates[k]
                         if comp[i] != home:
                             continue
                         dx = max(sh[i][1] - cx, cx - sh[i][3], 0.0)
@@ -1000,14 +1157,8 @@ def via_plates(rules, rec, ref=(), cut_layers=("VIA1", "VIA2", "VIA3")):
                     if near is None or near[0] > dmax + 1e-9:
                         continue
                     # two cuts on one branch also pass, at any spacing
-                    sibs = sum(1 for o in cuts
-                               if o is not c and
-                               any(sh[i][1] - 1e-9 <= (o[1] + o[3]) / 2.0
-                                   <= sh[i][3] + 1e-9 and
-                                   sh[i][2] - 1e-9 <= (o[2] + o[4]) / 2.0
-                                   <= sh[i][4] + 1e-9 and comp[i] == home
-                                   for i in range(len(sh))))
-                    if sibs:
+                    others = standing.get(home, ())
+                    if len(others) > 1 or (others and id(c) not in others):
                         continue
                     p = near[1]
                     out.append(
@@ -1272,13 +1423,19 @@ def spacing(rules, rec, ref=(), layers=("M1", "M2", "M3"), min_space=None,
         except Exception:                                   # noqa: BLE001
             pass
         near = _NearIndex(sh, refs, reach)
+        # ...and so are the drawn: an assembled array draws tens of
+        # thousands of shapes on one layer.
+        beside = _Grid([sh[i][1:5] for i in drawn])
+        anywhere = None                 # every shape, for the notch test
         for a in range(len(drawn)):
             i = drawn[a]
             ax1, ay1, ax2, ay2 = sh[i][1:5]
             # drawn-drawn once each, then the refs within `reach`. Union
             # of the two IS the old loop's kept set, minus pairs that
             # could not have been reported.
-            for j in drawn[a + 1:] + near.query(ax1, ay1, ax2, ay2):
+            after = [drawn[k] for k in
+                     beside.query(ax1, ay1, ax2, ay2, reach, a)]
+            for j in after + near.query(ax1, ay1, ax2, ay2):
                 same = comp[i] == comp[j]
                 bx1, by1, bx2, by2 = sh[j][1:5]
                 dx = max(bx1 - ax2, ax1 - bx2)
@@ -1346,7 +1503,10 @@ def spacing(rules, rec, ref=(), layers=("M1", "M2", "M3"), min_space=None,
                               min(ax2, bx2), max(ay1, by1))
                     if gr[2] - gr[0] <= 1e-9 or gr[3] - gr[1] <= 1e-9:
                         continue
-                    others = [sh[k][1:5] for k in range(len(sh))
+                    # only a shape over the gap can fill any of it
+                    if anywhere is None:
+                        anywhere = _Grid([q[1:5] for q in sh])
+                    others = [sh[k][1:5] for k in anywhere.query(*gr)
                               if k != i and k != j and comp[k] == comp[i]]
                     if not _uncovered(gr, others):
                         continue        # the polygon fills its own gap

@@ -474,3 +474,351 @@ def test_the_near_index_never_misses_a_shape_within_reach():
                 if dx <= reach + 1e-12 and dy <= reach + 1e-12:
                     want.add(j)
             assert want <= got, (reach, sorted(want - got)[:5])
+
+
+# ---- the index: same findings as all pairs, in a fraction of the pairs --
+
+def test_the_grid_never_misses_a_box_within_reach():
+    """`_Grid` proposes and the gates decide, so a box it fails to propose is
+    a finding nobody makes. Mixed sizes are the point: cut-sized, rail-long,
+    plate-large, zero-area and (invalid, but it must not vanish) inverted."""
+    import random
+    rng = random.Random(11)
+    boxes = []
+    for _ in range(600):
+        x, y = rng.uniform(0, 60), rng.uniform(0, 60)
+        w, h = rng.choice([(0.05, 0.05), (rng.uniform(1, 50), 0.05),
+                           (0.05, rng.uniform(1, 50)), (8.0, 8.0),
+                           (0.0, 0.3), (rng.uniform(0, 1), rng.uniform(0, 1))])
+        boxes.append((x, y, x + w, y + h))
+    boxes.append((5.0, 5.0, 3.0, 4.0))
+    grid = audit._Grid(boxes)
+    norm = [(min(a, c), min(b, d), max(a, c), max(b, d))
+            for a, b, c, d in boxes]
+    for reach in (0.0, 0.05, 2.0):
+        for k in range(0, len(boxes), 7):
+            q = norm[k]
+            for after in (-1, k):
+                got = grid.query(q[0], q[1], q[2], q[3], reach, after)
+                assert got == sorted(set(got)) and all(j > after for j in got)
+                want = set(j for j, b in enumerate(norm) if j > after
+                           and max(b[0] - q[2], q[0] - b[2]) <= reach + 1e-9
+                           and max(b[1] - q[3], q[1] - b[3]) <= reach + 1e-9)
+                assert want <= set(got), (reach, sorted(want - set(got))[:5])
+
+
+class _EveryGrid(object):
+    """The index that rules nothing out: with it the gates are all-pairs."""
+
+    def __init__(self, boxes):
+        self._n = len(list(boxes))
+
+    def query(self, x1, y1, x2, y2, reach=0.0, after=-1):
+        return list(range(after + 1, self._n))
+
+
+class _BusyRules(StubRules):
+    """Every optional rule switched on, so that every branch has a say."""
+
+    def line_end_pair_space(self, layer):
+        return 0.08
+
+    def wide_metal_tiers(self, layer):
+        return [{"width_gt_um": 0.15, "parallel_run_gt_um": 0.1,
+                 "space_um": 0.12}]
+
+    def via_geometry(self, cut):
+        return (0.05, 0.03, 0.0)
+
+    def via_enclosure_crowded(self):
+        return {"rule": "Mx.EN.11", "metal_width_gt_um": 0.04,
+                "metal_width_le_um": 0.3, "neighbour_space_lt_um": 0.2,
+                "parallel_run_gt_um": 0.0, "value_um": 0.05}
+
+    def via_redundancy_tiers(self, tier):
+        return ({"rule": "VIAx.R.2", "width_and_length_gt_um": 0.18,
+                 "options": ({"count": 2, "shape": "square",
+                              "max_space_um": 0.1},)},
+                {"rule": "VIAx.R.3", "width_and_length_gt_um": 0.44,
+                 "options": ({"count": 4, "shape": "square",
+                              "max_space_um": 0.13},
+                             {"count": 1, "shape": "rectangular"})})
+
+    def via_par_space(self, cut):
+        return (0.1, -0.04)
+
+    def via_rect_cut(self, cut=None):
+        return (0.13, 0.05)
+
+
+def _random_block(seed):
+    """Dense rects on a 0.01 lattice: wires, pads, cut chains, plates with
+    branches, duplicates -- enough for every gate to find something."""
+    import random
+    rng = random.Random(seed)
+    side = rng.choice([1.5, 4.0, 12.0])
+    nets = ["a", "b", "c", "d"][:rng.randint(2, 4)]
+
+    def box(layer, x, y, w, h, net):
+        return (layer, round(x, 2), round(y, 2), round(x + w, 2),
+                round(y + h, 2), net)
+
+    out = []
+    for _ in range(rng.choice([30, 120, 300])):
+        x, y = rng.uniform(0, side), rng.uniform(0, side)
+        net, kind = rng.choice(nets), rng.random()
+        if kind < 0.3:
+            n = rng.randint(1, 3)
+            step = rng.choice([0.1, 0.12, 0.18])
+            for k in range(rng.choice([1, 1, 2, 4])):
+                out.append(box("VIA%d" % n, x + k * step, y, 0.05, 0.05, net))
+            e = rng.choice([0.0, 0.01, 0.05, 0.3])
+            out.append(box("M%d" % n, x - e, y - 0.02, 0.05 + 2 * e, 0.09, net))
+        elif kind < 0.55:
+            long_ = rng.uniform(0.2, side)
+            w, h = rng.choice([(long_, 0.05), (0.05, long_)])
+            out.append(box(rng.choice(["M1", "M2", "M3", "M4"]), x, y, w, h,
+                           net))
+        elif kind < 0.95:
+            out.append(box(rng.choice(["M1", "M2", "M3", "M4", "PO"]), x, y,
+                           rng.uniform(0.02, 0.3), rng.uniform(0.02, 0.3), net))
+        else:
+            n = rng.randint(1, 3)
+            w = rng.choice([0.3, 0.6])
+            out.append(box("M%d" % n, x, y, w, w, net))
+            out.append(box("M%d" % n, x + w, y + 0.02, 1.0, 0.08, net))
+            for _k in range(rng.randint(1, 2)):
+                out.append(box("VIA%d" % n, x + w + rng.uniform(0, 0.9),
+                               y + 0.03, 0.05, 0.05, net))
+        if rng.random() < 0.03:
+            out.append(out[-1])
+    return out
+
+
+def _every_gate(rec, ref):
+    rules = _BusyRules()
+    layers = ("M1", "M2", "M3", "M4")
+    sh, nr = audit.shorts(rec, GAP)
+    return {
+        "shorts": sh + nr,
+        "opens": audit.opens(rec + ref),
+        "enclosure": audit.via_enclosure(rules, rec, ref),
+        "crowded": audit.via_crowded_enclosure(rules, rec, ref),
+        "cut-space": audit.via_cut_space(rules, rec, ref),
+        "wide": audit.via_wide_landing(rules, rec, ref),
+        "plates": audit.via_plates(rules, rec, ref),
+        "spacing": audit.spacing(rules, rec, ref, layers=layers),
+        "min-area": audit.min_area(rules, rec, ref, layers=layers),
+        "min-edge": audit.min_edge(rules, rec, ref, layers=layers),
+    }
+
+
+def test_the_index_changes_no_finding():
+    """STOP **AN OPTIMISATION OF A SIGNOFF GATE HAS TO CHANGE NOTHING.** The
+    same strings, counts, dedupe keys and example locations, with the index
+    and with one that proposes every shape."""
+    seen = {}
+    real = audit._Grid
+    for seed in range(60):
+        rec = _random_block(seed)
+        ref = _random_block(1000 + seed)[:40] if seed % 2 else []
+        got = _every_gate(rec, ref)
+        try:
+            audit._Grid = _EveryGrid
+            want = _every_gate(rec, ref)
+        finally:
+            audit._Grid = real
+        for gate in want:
+            assert got[gate] == want[gate], (seed, gate)
+            seen[gate] = seen.get(gate, 0) + len(want[gate])
+    # a comparison of two empty lists proves nothing
+    assert all(seen.values()), seen
+
+
+def _all_pairs_shorts(rec, gap):
+    """`shorts` as it was before the index, reduced to (dicts of pairs)."""
+    by, sh, nr = {}, {}, {}
+    for ly, x1, y1, x2, y2, net in rec:
+        by.setdefault(ly, []).append((x1, y1, x2, y2, net))
+
+    def sep(a, b):
+        return (max(a[0] - b[2], b[0] - a[2]), max(a[1] - b[3], b[1] - a[3]))
+
+    for ly in audit.SHORT_LAYERS:
+        shp = by.get(ly, [])
+        find, union = audit._union_find(len(shp))
+        for i, a in enumerate(shp):
+            for j in range(i + 1, len(shp)):
+                if a[4] == shp[j][4] and max(sep(a, shp[j])) <= 1e-6:
+                    union(i, j)
+        for i, a in enumerate(shp):
+            for j in range(i + 1, len(shp)):
+                b = shp[j]
+                if max(sep(a, b)) > gap - 1e-6:
+                    continue
+                touch = max(sep(a, b)) <= 1e-6
+                key = (ly,) + tuple(sorted((str(a[4]), str(b[4]))))
+                if a[4] == b[4]:
+                    if not touch and find(i) != find(j):
+                        nr.setdefault(key, []).append((a, b))
+                else:
+                    (sh if touch else nr).setdefault(key, []).append((a, b))
+    for vly, mls in audit.VIA_MET.items():
+        for c in by.get(vly, ()):
+            for ml in mls:
+                for m in by.get(ml, ()):
+                    if (m[4] != c[4] and m[0] < c[2] - 1e-6
+                            and c[0] < m[2] - 1e-6 and m[1] < c[3] - 1e-6
+                            and c[1] < m[3] - 1e-6):
+                        key = (vly + ">" + ml,) + tuple(
+                            sorted((str(c[4]), str(m[4]))))
+                        sh.setdefault(key, []).append((c, m))
+
+    def fmt(tag, d):
+        return ["{} {} {}: x{} @ ({:.3f},{:.3f})".format(
+            tag, k[0], "/".join(k[1:]), len(p),
+            (max(p[0][0][0], p[0][1][0]) + min(p[0][0][2], p[0][1][2])) / 2,
+            (max(p[0][0][1], p[0][1][1]) + min(p[0][0][3], p[0][1][3])) / 2)
+            for k, p in sorted(d.items())]
+    return fmt("SHORT", sh), fmt("NEAR", nr)
+
+
+def _all_pairs_split_nets(rec):
+    """`opens` as it was: every pair of one net's conductors."""
+    by_net = {}
+    conductors = (set(audit.METALS) | set(audit.VIA_MET) | set(audit.CONTACT)
+                  | set(("OD", "PO", "M1")))
+    for r in rec:
+        if r[0] in conductors and r[5] is not None:
+            by_net.setdefault(r[5], []).append(r)
+    out = []
+    for net, shp in sorted(by_net.items()):
+        find, union = audit._union_find(len(shp))
+        for i, a in enumerate(shp):
+            for j in range(i + 1, len(shp)):
+                b = shp[j]
+                dx = max(a[1] - b[3], b[1] - a[3])
+                dy = max(a[2] - b[4], b[2] - a[4])
+                if a[0] == b[0]:
+                    conn = dx <= 1e-6 and dy <= 1e-6
+                else:
+                    conn = dx < -1e-6 and dy < -1e-6 and (
+                        b[0] in audit.VIA_MET.get(a[0], ())
+                        or a[0] in audit.VIA_MET.get(b[0], ())
+                        or b[0] in audit.CONTACT.get(a[0], ())
+                        or a[0] in audit.CONTACT.get(b[0], ()))
+                if conn:
+                    union(i, j)
+        comps = {}
+        for i in range(len(shp)):
+            comps.setdefault(find(i), []).append(i)
+        big = [c for c in comps.values() if len(c) >= 2]
+        if len(big) > 1:
+            pieces = sorted(big, key=len)
+            small = pieces[0]
+            out.append(
+                "OPEN {}: {} routed pieces (sizes {}), smallest at "
+                "({:.3f},{:.3f})-({:.3f},{:.3f})".format(
+                    net, len(big), "/".join(str(len(p)) for p in pieces),
+                    min(shp[i][1] for i in small),
+                    min(shp[i][2] for i in small),
+                    max(shp[i][3] for i in small),
+                    max(shp[i][4] for i in small)))
+    return out
+
+
+def test_shorts_and_opens_match_the_all_pairs_versions():
+    """These two are restructured as well as indexed -- `opens` now asks only
+    the layer pairs that can connect -- so they are held to the old code."""
+    nshort = nopen = 0
+    for seed in range(60):
+        rec = _random_block(2000 + seed)
+        for gap in (0.0, GAP, 0.2):
+            want = _all_pairs_shorts(rec, gap)
+            assert audit.shorts(rec, gap) == want, (seed, gap)
+            nshort += len(want[0]) + len(want[1])
+        assert audit.opens(rec) == _all_pairs_split_nets(rec), seed
+        nopen += len(_all_pairs_split_nets(rec))
+    assert nshort and nopen
+
+
+def test_via_plates_a_second_cut_on_the_branch_clears_it():
+    """The sibling count is by polygon, and a cut is not its own sibling even
+    when the caller lists the same rect twice."""
+    plate = [_r("M1", 0, 0, 0.4, 0.4, "a"),
+             _r("M1", 0.4, 0.1, 1.4, 0.18, "a")]
+    one = _r("VIA1", 0.6, 0.11, 0.65, 0.16, "a")
+    two = _r("VIA1", 1.0, 0.11, 1.05, 0.16, "a")
+    assert len(audit.via_plates(R, plate + [one])) == 1
+    assert audit.via_plates(R, plate + [one, two]) == []
+    # one finding, not two: the gate stops at its first cut per tier
+    assert len(audit.via_plates(R, plate + [one, one])) == 1
+
+
+def _drawn_array(ncol, nrow):
+    """A drawn-metal capacitor array: every unit a few lines and a dozen cuts,
+    every row one long bar, nearly all of it one net."""
+    out = []
+    for r in range(nrow):
+        y = r * 0.75
+        net = "B%d" % (0 if r % 4 else 1 + r // 4)
+        for c in range(ncol):
+            x = c * 1.3
+            out.append(("M4", x, y, x + 1.2, y + 0.45, net))
+            for yl in (0.0, 0.2, 0.4):
+                out.append(("M5", x, y + yl, x + 1.2, y + yl + 0.05, net))
+                for xv in (0.1, 0.22, 0.93, 1.05):
+                    out.append(("VIA4", x + xv, y + yl, x + xv + 0.05,
+                                y + yl + 0.05, net))
+            for xv in (0.5, 0.62):
+                out.append(("VIA3", x + xv, y + 0.2, x + xv + 0.05, y + 0.25,
+                            net))
+        out.append(("M3", -0.5, y + 0.13, ncol * 1.3, y + 0.31, net))
+    # one rail per net, full height, joining that net's row bars
+    for k, net in enumerate(sorted(set(q[5] for q in out))):
+        x = -0.6 - 0.4 * k
+        for r in range(nrow):
+            if "B%d" % (0 if r % 4 else 1 + r // 4) == net:
+                out.append(("M2", x, r * 0.75 + 0.13, 0.0, r * 0.75 + 0.31, net))
+                out.append(("VIA2", -0.45, r * 0.75 + 0.2, -0.4,
+                            r * 0.75 + 0.25, net))
+        out.append(("M2", x, 0.0, x + 0.1, nrow * 0.75, net))
+    return out
+
+
+def test_a_large_array_is_audited_in_seconds():
+    """The case that forced the index: 40 minutes of all-pairs on a 77k-rect
+    array. Work is bounded in candidates proposed, which no slow host can
+    change, and by a wall clock wide enough for any."""
+    import time
+    rec = _drawn_array(40, 40)
+    assert len(rec) > 27000
+    rules = _BusyRules()
+    proposed = [0]
+    real = audit._Grid.query
+
+    def counting(self, *a, **k):
+        got = real(self, *a, **k)
+        proposed[0] += len(got)
+        return got
+
+    t0 = time.time()
+    try:
+        audit._Grid.query = counting
+        audit.run(rec, GAP, verbose=False)
+        audit.via_enclosure(rules, rec)
+        audit.via_cut_space(rules, rec)
+        audit.via_wide_landing(rules, rec)
+        audit.via_crowded_enclosure(rules, rec)
+        audit.via_plates(rules, rec)
+        audit.spacing(rules, rec, layers=("M2", "M3", "M4", "M5"))
+    finally:
+        audit._Grid.query = real
+    assert proposed[0] < 200 * len(rec), proposed[0]
+    assert time.time() - t0 < 120.0
+    # and the gate that matters here still sees one unit cut off its row
+    cut = [q for q in rec
+           if not (q[0] == "VIA3" and q[5] == "B0" and q[2] < 1.2
+                   and 0.0 < q[1] < 1.2)]
+    assert len(cut) < len(rec)
+    assert any(ln.startswith("OPEN B0") for ln in audit.opens(cut))
