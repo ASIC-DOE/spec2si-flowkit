@@ -21,8 +21,9 @@ summary: Where routekit stands after the 2026-08-26 sessions and the exact next 
 > size-levelled grid; findings identical to the all-pairs code) and now carries
 > spec2si-tsmc28's local drift (`via_cut_space`, indexed merge and spacing).
 > Until each port re-vendors `audit.py` and `test_audit.py`, `sync.py
-> --check-all` lists them as drifted. tsmc28 also drifts in `routekit/solve.py`
-> and `test_solve.py`, NOT upstreamed: resolve those before any `--to` there.
+> --check-all` lists them as drifted. `routekit/solve.py` and `test_solve.py`
+> also show drifted; tsmc28's differ from this copy in both directions and were
+> not looked into, so compare them before any `--to` there.
 
 > **2026-09-12, a different workstream:** the artifact browser (`browse/`)
 > and the cluster transport (`jobs/`, landing in each port's deployment area) are vendored
