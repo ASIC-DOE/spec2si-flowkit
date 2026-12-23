@@ -386,14 +386,15 @@ def _consumer_entry(dest):
     return None
 
 
-def _skill_files_for(dest):
-    entry = _consumer_entry(dest)
-    packs = (entry or {}).get("skill_packs") or ["core"]
+def _skill_files_for(dest, packs=None):
+    if packs is None:
+        entry = _consumer_entry(dest)
+        packs = (entry or {}).get("skill_packs") or ["core"]
     out = list(SKILL_TOOLING_FILES)
     seen = set(dst for _src, dst in out)
     for pack in packs:
         if pack not in SKILL_PACKS:
-            raise ValueError("unknown skill pack %r in consumers.json" % (pack,))
+            raise ValueError("unknown skill pack %r" % (pack,))
         for pair in SKILL_PACKS[pack]:
             if pair[1] not in seen:
                 out.append(pair)
@@ -401,17 +402,17 @@ def _skill_files_for(dest):
     return out
 
 
-def files_for(dest, group=None):
+def files_for(dest, group=None, packs=None):
     """Return [(src_rel, dst_rel)] for dest, optionally restricted to one group."""
     if group == "skills":
-        return _skill_files_for(dest)
+        return _skill_files_for(dest, packs=packs)
     if group == "docs":
         return list(DOCS_GROUP_FILES)
     if group is not None:
         raise ValueError("unknown sync group %r (expected: skills, docs)" % (group,))
     out = list(FILES)
     seen = set(dst for _src, dst in out)
-    for pair in _skill_files_for(dest):
+    for pair in _skill_files_for(dest, packs=packs):
         if pair[1] not in seen:
             out.append(pair)
             seen.add(pair[1])
@@ -480,9 +481,9 @@ def consumers():
     return out
 
 
-def vendor(dest, group=None):
+def vendor(dest, group=None, packs=None):
     n = 0
-    for src_rel, dst_rel in files_for(dest, group=group):
+    for src_rel, dst_rel in files_for(dest, group=group, packs=packs):
         src = os.path.join(HERE, src_rel)
         dst = os.path.join(dest, dst_rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -543,10 +544,24 @@ def main(argv):
     if "--update" in argv:
         idx = argv.index("--update")
         if idx + 2 >= len(argv):
-            print("!! usage: sync.py --update <skills|docs> <repo>")
+            print("!! usage: sync.py --update <skills|docs> <repo> [--packs a,b]")
             return 2
         group = argv[idx + 1]
         dest = localize(argv[idx + 2])
+        packs = None
+        if "--packs" in argv:
+            pidx = argv.index("--packs")
+            if pidx + 1 >= len(argv):
+                print("!! usage: --packs core,cmos-analog,...")
+                return 2
+            packs = [p.strip() for p in argv[pidx + 1].split(",") if p.strip()]
+            if not packs:
+                print("!! --packs must name at least one pack")
+                return 2
+            bad_packs = [p for p in packs if p not in SKILL_PACKS]
+            if bad_packs:
+                print("!! unknown skill pack(s): {}".format(", ".join(bad_packs)))
+                return 2
         why = usable_dest(dest)
         if why:
             print("!! refusing --update {} {}: {}.".format(group, dest, why))
@@ -554,8 +569,11 @@ def main(argv):
         if group not in ("skills", "docs"):
             print("!! unknown group {!r} (expected: skills, docs)".format(group))
             return 2
+        if packs is not None and group != "skills":
+            print("!! --packs is only valid with --update skills")
+            return 2
         print("updating group '{}' in {}".format(group, dest))
-        vendor(dest, group=group)
+        vendor(dest, group=group, packs=packs)
         return 0
     if "--to" in argv:
         dest = localize(argv[argv.index("--to") + 1])

@@ -186,14 +186,17 @@ def _git_state(repo):
         head = subprocess.check_output(
             ["git", "-C", repo, "rev-parse", "--short", "HEAD"],
             stderr=subprocess.DEVNULL,
+            timeout=2,
         ).decode("utf-8", "replace").strip()
         branch = subprocess.check_output(
             ["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"],
             stderr=subprocess.DEVNULL,
+            timeout=2,
         ).decode("utf-8", "replace").strip()
         porcelain = subprocess.check_output(
-            ["git", "-C", repo, "status", "--porcelain"],
+            ["git", "-C", repo, "status", "--porcelain", "--untracked-files=no"],
             stderr=subprocess.DEVNULL,
+            timeout=2,
         ).decode("utf-8", "replace").splitlines()
         state = {"head": head or "unknown", "branch": branch or "unknown", "dirty": len(porcelain)}
     except Exception:
@@ -241,6 +244,7 @@ def compile_bundle(
     disclosure=None,
     endpoint="cloud",
     extra_skills=(),
+    include_git=True,
 ):
     """Compile a bounded skill bundle dict for the requested role/tier/endpoint."""
     if tier not in MODEL_TIERS:
@@ -353,7 +357,7 @@ def compile_bundle(
     bundle_sha = _sha256_bytes(
         json.dumps(digest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     )
-    git_info = _git_state(repo)
+    git_info = _git_state(repo) if include_git else {"head": "skipped", "branch": "skipped", "dirty": -1}
 
     return {
         "schema": 1,

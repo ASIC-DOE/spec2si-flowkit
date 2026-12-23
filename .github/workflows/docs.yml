@@ -71,7 +71,7 @@ jobs:
           python skills/test_skills.py --self-test
           python skills/test_skills.py .
 
-      - name: site hooks and worker Phase 2 tests
+      - name: site hooks and worker Phase 2/3 tests
         run: |
           python site/hooks/test_hooks.py
-          python -m unittest worker.test_controller worker.test_phase2
+          python -m unittest worker.test_controller worker.test_phase2 worker.test_ablate_skills

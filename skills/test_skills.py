@@ -127,7 +127,7 @@ def check_repo(repo):
     for role in sorted(profiles.keys()):
         for tier, endpoint in (("frontier", "cloud"), ("local-slm", "local")):
             try:
-                compile_bundle(repo, role=role, tier=tier, endpoint=endpoint)
+                compile_bundle(repo, role=role, tier=tier, endpoint=endpoint, include_git=False)
             except Exception as exc:  # noqa: BLE001
                 errors.append("compile(%s, %s, %s) failed: %s" % (role, tier, endpoint, exc))
 

@@ -10,7 +10,7 @@ summary: Architecture and phased rollout plan (Phases 0-3) for role-scoped, cros
 
 # Agent skills — role-scoped, cross-platform skill architecture
 
-> **Status (2026-12-23):** Phases 0, 1, and 2 implemented and verified (`spec2si-flowkit`, pilot ports `spec2si-tsmc65` and `spec2si-aim`, `docs/` re-vendored to all 7 ports, `worker/` role/harness integration, and cross-harness `site/hooks/` guards). Phase 3 (remaining 5 ports + standalone repos + A/B skill ablations) is next.
+> **Status (2026-12-23):** Phases 0, 1, 2, and 3 implemented across `spec2si-flowkit`, all 7 registered process ports (`tsmc65`, `aim`, `sky130`, `gf12lp`, `seeqc`, `xt011`, `tsmc28`), and the 3 standalone repos (`open`, `rhbd`, `slm`), plus matched-budget A/B ablation harness `worker/ablate_skills.py`. (`tsmc28` and `xt011` remain uncommitted on active feature branches; Phase 3 commits stay local pending review.)
 
 ## 1. Current status survey (baseline, 2026-12-23)
 
