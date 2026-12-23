@@ -57,6 +57,13 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from jobs import failure  # noqa: E402  (flowkit's report format and renderer)
+from skills import DISCLOSURE_TIERS, ENDPOINTS, MODEL_TIERS  # noqa: E402
+from skills.compile import (  # noqa: E402
+    DisclosureError,
+    compile_bundle,
+    format_markdown as format_skill_markdown,
+    format_system_prompt as format_skill_system_prompt,
+)
 from worker import harness as harness_module  # noqa: E402
 
 GATE_OUTPUT_MAX = 6000
@@ -97,6 +104,15 @@ def load_contract(path):
     c.setdefault("protected", [])
     c.setdefault("context", [])
     c.setdefault("base", "HEAD")
+    c.setdefault("role", None)
+    require(c["role"] is None or (isinstance(c["role"], str) and c["role"].strip()),
+            "role must be a non-empty string")
+    c.setdefault("extra_skills", [])
+    require(isinstance(c["extra_skills"], list) and all(isinstance(s, str) and s.strip() for s in c["extra_skills"]),
+            "extra_skills must be a list of skill names")
+    c.setdefault("skill_tier", None)
+    require(c["skill_tier"] is None or c["skill_tier"] in MODEL_TIERS,
+            "skill_tier must be one of " + ", ".join(MODEL_TIERS))
     c.setdefault("failure_report", None)
     require(c["failure_report"] is None or os.path.isfile(c["failure_report"]),
             "failure_report must be an existing file")
@@ -164,9 +180,30 @@ def load_contract(path):
     require(1 <= b["rounds"] <= 10, "rounds 1..10")
     h = c.setdefault("harness", {})
     h.setdefault("name", "claude")
-    require(h["name"] in ("claude", "codex"), "harness is claude or codex")
+    require(h["name"] in ("claude", "codex", "gemini", "openai-compat"),
+            "harness is claude, codex, gemini, or openai-compat")
     h.setdefault("model", None)
     h.setdefault("round_timeout", 1800)
+    if h["name"] == "openai-compat":
+        base_url = h.get("base_url") or ""
+        require(isinstance(base_url, str) and base_url.strip(),
+                "openai-compat harness requires non-empty base_url")
+        low_url = base_url.lower()
+        default_ep = "local" if ("127.0.0.1" in low_url or "localhost" in low_url) else "bnl-brain"
+        h.setdefault("endpoint", default_ep)
+        require(h["endpoint"] in ENDPOINTS, "harness endpoint must be one of " + ", ".join(ENDPOINTS))
+        if h.get("api_key_file") is not None:
+            require(isinstance(h["api_key_file"], str) and h["api_key_file"].strip(),
+                    "api_key_file must be a non-empty string")
+        if h.get("api_key_env") is not None:
+            require(isinstance(h["api_key_env"], str) and h["api_key_env"].strip(),
+                    "api_key_env must be a non-empty string")
+        h.setdefault("max_tokens", 4096)
+        require(isinstance(h["max_tokens"], int) and h["max_tokens"] > 0,
+                "max_tokens must be a positive integer")
+    if h.get("disclosure") is not None:
+        require(h["disclosure"] in DISCLOSURE_TIERS,
+                "harness disclosure must be one of " + ", ".join(DISCLOSURE_TIERS))
     return c
 
 
@@ -209,6 +246,8 @@ class Run:
         self.licensed = 0
         self.experiments = []
         self.baseline_reports = []
+        self.skill_bundle = None
+        self.skill_text = ""
 
     # -- ledger ------------------------------------------------------------
     def log(self, event, **fields):
@@ -226,8 +265,9 @@ class Run:
             base = git(repo, "rev-parse", self.c["base"]).strip()
             git(repo, "worktree", "add", "-b", self.branch, self.wt, base)
         self.base = base
+        self.compile_skills()
         self.log("preflight", repo=repo, base=base, branch=self.branch, worktree=self.wt,
-                 checkout_dirty_files=len(dirty), contract=self.c)
+                 checkout_dirty_files=len(dirty), contract=self.c, skill_bundle=self.skill_bundle)
         gates = self.gates("baseline")
         self.baseline_reports = [g["failure_report"] for g in gates if g.get("failure_report")]
         broken = [g["name"] for g in gates if not g["acceptance"] and not g["passed"]]
@@ -545,9 +585,88 @@ class Run:
             return names, diff, "diff too large: %d changed lines (limit %d)" % (changed, DIFF_LINES_MAX)
         return names, diff, None
 
+    def compile_skills(self):
+        """Compile the contract's role-scoped skill bundle before any model call."""
+        role = self.c.get("role")
+        if not role:
+            self.skill_bundle = None
+            self.skill_text = ""
+            return None
+        h = self.c["harness"]
+        if h["name"] == "openai-compat":
+            endpoint = h.get("endpoint") or "bnl-brain"
+            tier = self.c.get("skill_tier") or ("local-slm" if endpoint == "local" else "onsite-120b")
+            disclosure = h.get("disclosure") or ("onsite-only" if endpoint in ("bnl-brain", "local") else "port-internal")
+        else:
+            endpoint = "cloud"
+            tier = self.c.get("skill_tier") or "frontier"
+            disclosure = h.get("disclosure") or "port-internal"
+        root = self.wt
+        if not (os.path.isfile(os.path.join(root, "skills", "profiles.core.json"))
+                or os.path.isfile(os.path.join(root, "skills", "profiles.json"))):
+            root = self.c["repo"]
+        try:
+            bundle = compile_bundle(
+                repo=root,
+                role=role,
+                tier=tier,
+                disclosure=disclosure,
+                endpoint=endpoint,
+                extra_skills=tuple(self.c.get("extra_skills") or ()),
+            )
+        except DisclosureError as exc:
+            raise Refusal("skill disclosure refused: %s" % exc)
+        except (ValueError, OSError) as exc:
+            raise Refusal("skill compilation failed: %s" % exc)
+        if tier in ("onsite-120b", "local-slm"):
+            text = format_skill_system_prompt(bundle)
+        else:
+            text = format_skill_markdown(bundle)
+        with open(os.path.join(self.dir, "skill_briefing.md"), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        self.skill_text = text
+        self.skill_bundle = {
+            "role": bundle["role"],
+            "tier": bundle["tier"],
+            "endpoint": bundle["endpoint"],
+            "disclosure": bundle["disclosure"],
+            "skill_bundle_sha256": bundle["skill_bundle_sha256"],
+            "estimated_tokens": bundle["estimated_tokens"],
+            "budget_tokens": bundle["budget_tokens"],
+            "skills": [s["name"] for s in bundle["skills"]],
+        }
+        return self.skill_bundle
+
+    def _editable_snapshots(self, max_bytes=32768):
+        """Return bounded {rel_path: text} snapshots of existing editable files inside self.wt."""
+        files = {}
+        total = 0
+        try:
+            tracked = [p for p in git(self.wt, "ls-files").splitlines() if p]
+        except Exception:
+            tracked = []
+        for rel in sorted(tracked):
+            if matches(rel, BYPRODUCTS) or not matches(rel, self.c["editable"]):
+                continue
+            full = os.path.join(self.wt, *rel.split("/"))
+            if not os.path.isfile(full):
+                continue
+            try:
+                raw = open(full, "rb").read(max_bytes + 1)
+            except OSError:
+                continue
+            if total + len(raw) > max_bytes:
+                break
+            files[rel] = raw.decode("utf-8", "replace")
+            total += len(raw)
+        return files
+
     def prompt(self, last_gates):
         c = self.c
-        lines = [
+        lines = []
+        if getattr(self, "skill_text", ""):
+            lines += [self.skill_text.rstrip(), "", "---", ""]
+        lines += [
             "You are a bounded implementation worker. The decision is made; implement it, do not reopen it.",
             "", "GOAL: " + c["goal"], "",
             ("You are in a fresh clone of the repository at base %s. Edit files there only. Work from this clone "
@@ -664,6 +783,10 @@ class Run:
             minutes=round((self.clock() - self.started) / 60.0, 2),
             outside_paths=(result.get("replay") or {}).get("outside_paths"),
             failure_report=result.get("failure_report"), harness_version=harness_version(self.c["harness"]["name"]))
+        sb = getattr(self, "skill_bundle", None)
+        if sb:
+            outcome["skill_role"] = sb["role"]
+            outcome["skill_bundle_sha256"] = sb["skill_bundle_sha256"]
         with open(os.path.join(self.dir, "outcome.json"), "w", encoding="utf-8") as fh:
             json.dump(outcome, fh, indent=1, sort_keys=True)
 
@@ -671,7 +794,10 @@ class Run:
         """Condition B's request: what a chat user would type, with the same briefing as C's contract
         and the same evidence as C's first round (the failing checks' output, reports and results)."""
         c = self.c
-        lines = [c["goal"], ""]
+        lines = []
+        if getattr(self, "skill_text", ""):
+            lines += [self.skill_text.rstrip(), "", "---", ""]
+        lines += [c["goal"], ""]
         failing = [g for g in baseline if not g["passed"]]
         if failing or (c["kind"] == "diagnosis" and c["failure_report"]):
             lines += ["What the checks show now:"]
@@ -740,8 +866,12 @@ class Run:
                                                  state=os.path.join(self.dir, "b-tasks"))
                 shell |= {"py -3 -m deployment.bnl.jobs.workflow:*", "py -3 %s:*" % t["adapter"]}
         shell = sorted(shell)
-        out = self.plain(h["name"], self.prompt_b(gates), self.wt, b["usd"], b["minutes"] * 60, record_dir, h.get("model"),
-                         shell)
+        if self.plain is harness_module.run_plain:
+            out = self.plain(h["name"], self.prompt_b(gates), self.wt, b["usd"], b["minutes"] * 60, record_dir,
+                             h.get("model"), shell, harness_cfg=h)
+        else:
+            out = self.plain(h["name"], self.prompt_b(gates), self.wt, b["usd"], b["minutes"] * 60, record_dir,
+                             h.get("model"), shell)
         self.cost += out.get("cost_usd") or 0.0
         text = out.get("text") or ""
         status_lines = [l.strip().strip("`") for l in text.splitlines() if l.strip().strip("`").startswith("STATUS:")]
@@ -865,8 +995,16 @@ class Run:
             per_round = min(self.c["budget"]["per_round_usd"], max(0.5, self.c["budget"]["usd"] - self.cost))
             h = self.c["harness"]
             args = (h["name"], self.prompt(last), self.wt, per_round, h["round_timeout"], record_dir, h.get("model"))
+            kw = {}
+            if self.c["replay"]:
+                kw["transcript"] = True
+            if self.harness is harness_module.run:
+                h_cfg = dict(h)
+                if h["name"] == "openai-compat":
+                    h_cfg["_editable_files"] = self._editable_snapshots()
+                kw["harness_cfg"] = h_cfg
             # A replay records Claude's tool calls too, so the audit can read them.
-            out = self.harness(*args, transcript=True) if self.c["replay"] else self.harness(*args)
+            out = self.harness(*args, **kw) if kw else self.harness(*args)
             self.cost += out.get("cost_usd") or 0.0
             entry = dict(round=n, proposal=out.get("proposal"), error=out.get("error"),
                          cost_usd=out.get("cost_usd"), tokens=out.get("tokens"), seconds=out.get("seconds"))
@@ -915,6 +1053,9 @@ class Run:
                      minutes=round((self.clock() - self.started) / 60.0, 1),
                      observations=final.get("observations", []), hypotheses=final.get("hypotheses", []),
                      summary=final.get("summary", ""))
+        sb = getattr(self, "skill_bundle", None)
+        if sb:
+            facts["skill_bundle"] = sb
         if self.c["replay"]:
             # Written only now, after the last round: the worker must never find it.
             oracle = self.c["replay"]["oracle_files"]
@@ -997,8 +1138,15 @@ _VERSIONS = {}
 
 def harness_version(name):
     """The harness's own version line, recorded with every comparison run (the protocol pins versions)."""
+    if name == "openai-compat":
+        return "openai-compat"
     if name not in _VERSIONS:
-        exe = harness_module.codex_exe() if name == "codex" else (shutil.which("claude") or "claude")
+        if name == "codex":
+            exe = harness_module.codex_exe()
+        elif name == "gemini":
+            exe = harness_module.gemini_exe()
+        else:
+            exe = shutil.which("claude") or "claude"
         try:
             p = subprocess.run([exe, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
             _VERSIONS[name] = p.stdout.decode("utf-8", "replace").strip().splitlines()[-1][:80]
@@ -1045,6 +1193,10 @@ def review_markdown(c, f):
              "- Goal: %s" % c["goal"],
              "- Branch `%s` from `%s`; worktree `%s`" % (f["branch"], f["base"][:12], f["worktree"]),
              "- %d round(s), %s, %.1f min" % (f["rounds"], spend(f), f["minutes"])]
+    if f.get("skill_bundle"):
+        sb = f["skill_bundle"]
+        lines += ["- Skills: role=%s, tier=%s, bundle=%s" % (
+            sb["role"], sb["tier"], sb["skill_bundle_sha256"][:12])]
     if f.get("files"):
         lines += ["- Files: " + ", ".join("`%s`" % n for n in f["files"]),
                   "- Patch: [change.patch](change.patch)"]
