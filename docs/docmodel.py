@@ -179,7 +179,11 @@ class DocModel(object):
     def __init__(self, root, index=None, doc_exclude=(), core=None):
         self.root = root
         self.index = index
-        self.doc_exclude = tuple(doc_exclude)
+        excl = tuple(doc_exclude)
+        agents_excl = os.sep + ".agents" + os.sep
+        if agents_excl not in excl:
+            excl = excl + (agents_excl,)
+        self.doc_exclude = excl
         self.core_path = core if core is not None else os.path.join(
             root, "policy", "docmeta.core.json")
         self.genres, self.aliases, self.required = self._load_core()

@@ -79,7 +79,7 @@ SKIP_DIRS = frozenset((".git", "__pycache__", "node_modules", "site",
 #: dead path in a dated log is a historical record and gating on it is noise,
 #: while the same dead path in a guide is the defect this gate exists for.
 #: Gate the genres that tell a reader to DO something now; report the rest.
-GATING = ("guide", "overview")
+GATING = ("guide", "overview", "skill")
 #: generated from code; a stale claim here is fixed by REGENERATING, and
 #: `reference` says so itself: "cannot go stale by construction".
 SKIP_GENRES = ("reference",)
@@ -460,6 +460,8 @@ def audit(root):
         with open(path, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
         genre = genre_of(text)
+        if genre == "" and re.match(r"^(?:.*/)?\.agents/skills/[^/]+/SKILL\.md$", rel_doc):
+            genre = "skill"
         if genre in SKIP_GENRES:
             continue
 
@@ -720,6 +722,19 @@ def self_test():
         if any(g in GATING for _d, g, _k, _x in f_log):
             print("SELF-TEST FAIL: a log must not gate: %r" % (f_log,))
             return 1
+        # Negative control: dead path/script in .agents/skills/demo/SKILL.md must gate as genre `skill`.
+        sk_dir = os.path.join(tmp, ".agents", "skills", "demo")
+        os.makedirs(sk_dir)
+        with open(os.path.join(sk_dir, "SKILL.md"), "w", encoding="utf-8") as fh:
+            fh.write("---\nname: demo\ndescription: demo\n---\n\nSee `engine/gone_skill.py`.\n")
+        _, f_skill = audit(tmp)
+        shutil.rmtree(os.path.join(tmp, ".agents"))
+        skill_hits = [(g, k, x) for _d, g, k, x in f_skill if x == "engine/gone_skill.py"]
+        if skill_hits != [("skill", "path", "engine/gone_skill.py")]:
+            print("SELF-TEST FAIL: .agents/skills SKILL.md dead path must gate as genre `skill`: %r"
+                  % (skill_hits,))
+            return 1
+
         # ⛔ CONTROL FOR THE IGNORE-PROBE BLINDNESS. `_ignored` tests a claim
         # under each top-level directory because .gitignore is path-sensitive;
         # a prefix that is itself ignored (`work/`) then matches EVERY claim

@@ -1,0 +1,198 @@
+{
+  "schema": 1,
+  "description": "Canonical role profiles for the spec2si Agent Skills compiler. Vendored to consumers as skills/profiles.core.json; repos add local path hints and extra mandatory overlays in skills/profiles.local.json.",
+  "profiles": {
+    "supervisor": {
+      "description": "System architecture, explore-to-implement task contracts, multi-repo coordination, and review.",
+      "mandatory": [
+        "spec2si-supervisor",
+        "spec2si-session-hygiene"
+      ],
+      "discoverable": "all",
+      "budgets": {
+        "frontier": 3000,
+        "onsite-120b": 2000,
+        "local-slm": 0
+      },
+      "path_hints": [
+        "docs/",
+        "policy/",
+        "README.md"
+      ]
+    },
+    "analog-schematic": {
+      "description": "Analog and mixed-signal circuit design, sizing, corner centering, and simulation benches.",
+      "mandatory": [
+        "spec2si-analog-schematic",
+        "spec2si-cluster-ops"
+      ],
+      "discoverable": [
+        "spec2si-em-sim",
+        "spec2si-physical-verify"
+      ],
+      "budgets": {
+        "frontier": 3000,
+        "onsite-120b": 1800,
+        "local-slm": 500
+      },
+      "path_hints": [
+        "analog/lib/",
+        "analog/char/",
+        "analog/bench/",
+        "circuit_env/"
+      ]
+    },
+    "digital-design": {
+      "description": "RTL design, behavioral verification, synthesis, place-and-route, and timing signoff.",
+      "mandatory": [
+        "spec2si-digital-design",
+        "spec2si-cluster-ops"
+      ],
+      "discoverable": [
+        "spec2si-physical-verify"
+      ],
+      "budgets": {
+        "frontier": 3000,
+        "onsite-120b": 1800,
+        "local-slm": 600
+      },
+      "path_hints": [
+        "dig_flows/",
+        "rtl/",
+        "digital/",
+        "sim/"
+      ]
+    },
+    "analog-layout": {
+      "description": "Headless analog layout generation, diffusion sharing, routing, abstracts, and geometry audits.",
+      "mandatory": [
+        "spec2si-analog-layout",
+        "spec2si-cluster-ops"
+      ],
+      "discoverable": [
+        "spec2si-physical-verify",
+        "spec2si-em-sim"
+      ],
+      "budgets": {
+        "frontier": 3000,
+        "onsite-120b": 1800,
+        "local-slm": 500
+      },
+      "path_hints": [
+        "analog/layout/",
+        "analog/engine/layout/",
+        "chip/floorplan/",
+        "routekit/"
+      ]
+    },
+    "physical-verify": {
+      "description": "DRC, LVS, PEX, DRC-in-the-loop repair, and extraction provenance verification.",
+      "mandatory": [
+        "spec2si-physical-verify",
+        "spec2si-cluster-ops"
+      ],
+      "discoverable": [
+        "spec2si-analog-layout",
+        "spec2si-digital-design"
+      ],
+      "budgets": {
+        "frontier": 3000,
+        "onsite-120b": 1800,
+        "local-slm": 500
+      },
+      "path_hints": [
+        "drcloop/",
+        "tech/signoff/",
+        "tech/wp1/"
+      ]
+    },
+    "pic-sim": {
+      "description": "Silicon photonics circuit simulation, compact models, surrogates, and spectral verification.",
+      "mandatory": [
+        "spec2si-pic-sim",
+        "spec2si-em-sim",
+        "spec2si-cluster-ops"
+      ],
+      "discoverable": [
+        "spec2si-pic-layout"
+      ],
+      "budgets": {
+        "frontier": 3000,
+        "onsite-120b": 2000,
+        "local-slm": 500
+      },
+      "path_hints": [
+        "tech/wp3/",
+        "tech/wp5/",
+        "tech/wp7/"
+      ]
+    },
+    "pic-layout": {
+      "description": "Silicon photonics layout generation, connector placement, pad audits, and rendering.",
+      "mandatory": [
+        "spec2si-pic-layout",
+        "spec2si-cluster-ops"
+      ],
+      "discoverable": [
+        "spec2si-pic-sim",
+        "spec2si-physical-verify"
+      ],
+      "budgets": {
+        "frontier": 3000,
+        "onsite-120b": 1800,
+        "local-slm": 500
+      },
+      "path_hints": [
+        "tech/wp2/",
+        "tech/render/"
+      ]
+    },
+    "sfq-design": {
+      "description": "Superconducting SFQ circuit design, timing budgets, JoSIM transient simulation, and cell provenance.",
+      "mandatory": [
+        "spec2si-sfq-design",
+        "spec2si-cluster-ops"
+      ],
+      "discoverable": [
+        "spec2si-em-sim",
+        "spec2si-physical-verify",
+        "spec2si-digital-design"
+      ],
+      "budgets": {
+        "frontier": 3000,
+        "onsite-120b": 2000,
+        "local-slm": 500
+      },
+      "path_hints": [
+        "sfqtime/",
+        "cells/",
+        "flows/",
+        "testbenches/sfq"
+      ]
+    },
+    "em-sim": {
+      "description": "Electromagnetic solvers (FDTD, FDE, Momentum, FEM, RFPro): mesh convergence, ports, phase sign, and de-embedding.",
+      "mandatory": [
+        "spec2si-em-sim",
+        "spec2si-cluster-ops"
+      ],
+      "discoverable": [
+        "spec2si-pic-sim",
+        "spec2si-sfq-design",
+        "spec2si-analog-layout"
+      ],
+      "budgets": {
+        "frontier": 3000,
+        "onsite-120b": 2000,
+        "local-slm": 500
+      },
+      "path_hints": [
+        "em/",
+        "tech/wp4/",
+        "rfpro",
+        "fdtd",
+        "momentum"
+      ]
+    }
+  }
+}

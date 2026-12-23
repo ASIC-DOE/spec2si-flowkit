@@ -334,6 +334,89 @@ FILES = [
     ("integrations/cluster_jobs/example_config.json", "integrations/cluster_jobs/example_config.json"),
 ]
 
+#: Role-scoped Agent Skills tooling (vendored to consumers with skill packs).
+SKILL_TOOLING_FILES = [
+    ("skills/__init__.py", "skills/__init__.py"),
+    ("skills/frontmatter.py", "skills/frontmatter.py"),
+    ("skills/profiles.json", "skills/profiles.core.json"),
+    ("skills/compile.py", "skills/compile.py"),
+    ("skills/session_hook.py", "skills/session_hook.py"),
+    ("skills/link_adapters.py", "skills/link_adapters.py"),
+    ("skills/test_skills.py", "skills/test_skills.py"),
+]
+
+#: Selectable shared skill packs declared per consumer via `skill_packs`.
+SKILL_PACKS = {
+    "core": [
+        (".agents/skills/spec2si-supervisor/SKILL.md", ".agents/skills/spec2si-supervisor/SKILL.md"),
+        (".agents/skills/spec2si-cluster-ops/SKILL.md", ".agents/skills/spec2si-cluster-ops/SKILL.md"),
+        (".agents/skills/spec2si-session-hygiene/SKILL.md", ".agents/skills/spec2si-session-hygiene/SKILL.md"),
+    ],
+    "cmos-analog": [
+        (".agents/skills/spec2si-analog-schematic/SKILL.md", ".agents/skills/spec2si-analog-schematic/SKILL.md"),
+        (".agents/skills/spec2si-analog-layout/SKILL.md", ".agents/skills/spec2si-analog-layout/SKILL.md"),
+        (".agents/skills/spec2si-physical-verify/SKILL.md", ".agents/skills/spec2si-physical-verify/SKILL.md"),
+    ],
+    "cmos-digital": [
+        (".agents/skills/spec2si-digital-design/SKILL.md", ".agents/skills/spec2si-digital-design/SKILL.md"),
+    ],
+    "photonics": [
+        (".agents/skills/spec2si-pic-sim/SKILL.md", ".agents/skills/spec2si-pic-sim/SKILL.md"),
+        (".agents/skills/spec2si-pic-layout/SKILL.md", ".agents/skills/spec2si-pic-layout/SKILL.md"),
+    ],
+    "sfq": [
+        (".agents/skills/spec2si-sfq-design/SKILL.md", ".agents/skills/spec2si-sfq-design/SKILL.md"),
+    ],
+    "em": [
+        (".agents/skills/spec2si-em-sim/SKILL.md", ".agents/skills/spec2si-em-sim/SKILL.md"),
+    ],
+}
+
+DOCS_GROUP_FILES = [
+    ("docs/docmodel.py", "docs/docmodel.py"),
+    ("docs/test_claims.py", "docs/test_claims.py"),
+]
+
+
+def _consumer_entry(dest):
+    target = os.path.normcase(os.path.abspath(dest))
+    for c in consumers():
+        if os.path.normcase(os.path.abspath(c["path"])) == target:
+            return c
+    return None
+
+
+def _skill_files_for(dest):
+    entry = _consumer_entry(dest)
+    packs = (entry or {}).get("skill_packs") or ["core"]
+    out = list(SKILL_TOOLING_FILES)
+    seen = set(dst for _src, dst in out)
+    for pack in packs:
+        if pack not in SKILL_PACKS:
+            raise ValueError("unknown skill pack %r in consumers.json" % (pack,))
+        for pair in SKILL_PACKS[pack]:
+            if pair[1] not in seen:
+                out.append(pair)
+                seen.add(pair[1])
+    return out
+
+
+def files_for(dest, group=None):
+    """Return [(src_rel, dst_rel)] for dest, optionally restricted to one group."""
+    if group == "skills":
+        return _skill_files_for(dest)
+    if group == "docs":
+        return list(DOCS_GROUP_FILES)
+    if group is not None:
+        raise ValueError("unknown sync group %r (expected: skills, docs)" % (group,))
+    out = list(FILES)
+    seen = set(dst for _src, dst in out)
+    for pair in _skill_files_for(dest):
+        if pair[1] not in seen:
+            out.append(pair)
+            seen.add(pair[1])
+    return out
+
 
 def sha256(path):
     h = hashlib.sha256()
@@ -397,9 +480,9 @@ def consumers():
     return out
 
 
-def vendor(dest):
+def vendor(dest, group=None):
     n = 0
-    for src_rel, dst_rel in FILES:
+    for src_rel, dst_rel in files_for(dest, group=group):
         src = os.path.join(HERE, src_rel)
         dst = os.path.join(dest, dst_rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -443,7 +526,7 @@ def check(dest):
     """[(rel, status)] -- 'ok' | 'DRIFTED' | 'MISSING' | 'not taken'."""
     out = []
     declared = skips(dest)
-    for src_rel, dst_rel in FILES:
+    for src_rel, dst_rel in files_for(dest):
         src = os.path.join(HERE, src_rel)
         dst = os.path.join(dest, dst_rel)
         if not os.path.exists(dst):
@@ -457,6 +540,23 @@ def check(dest):
 
 
 def main(argv):
+    if "--update" in argv:
+        idx = argv.index("--update")
+        if idx + 2 >= len(argv):
+            print("!! usage: sync.py --update <skills|docs> <repo>")
+            return 2
+        group = argv[idx + 1]
+        dest = localize(argv[idx + 2])
+        why = usable_dest(dest)
+        if why:
+            print("!! refusing --update {} {}: {}.".format(group, dest, why))
+            return 2
+        if group not in ("skills", "docs"):
+            print("!! unknown group {!r} (expected: skills, docs)".format(group))
+            return 2
+        print("updating group '{}' in {}".format(group, dest))
+        vendor(dest, group=group)
+        return 0
     if "--to" in argv:
         dest = localize(argv[argv.index("--to") + 1])
         why = usable_dest(dest)
